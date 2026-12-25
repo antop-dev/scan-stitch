@@ -2,6 +2,7 @@
 // 별도의 x86 프로세스로 실행한다.   사용법:
 //   twain-helper.exe list
 //   twain-helper.exe scan <소스이름> <dpi> <밝기(-100..100)> <출력.png> <showUI:0|1>
+// scan 은 진행 중에 "PROGRESS <0..100>" 줄을 stdout 으로 내보낸다.
 // 결과는 stdout(UTF-8 JSON), 오류는 stderr + 종료 코드 1.
 using System;
 using System.Collections.Generic;
@@ -21,7 +22,8 @@ static class Twain
         MSG_OPENDSM = 0x301, MSG_CLOSEDSM = 0x302, MSG_OPENDS = 0x401, MSG_CLOSEDS = 0x402,
         MSG_DISABLEDS = 0x501, MSG_ENABLEDS = 0x502, MSG_PROCESSEVENT = 0x601, MSG_ENDXFER = 0x701;
     const ushort TWRC_SUCCESS = 0, TWRC_XFERDONE = 6, TWRC_DSEVENT = 4, TWRC_NOTDSEVENT = 5;
-    const ushort TWTY_UINT16 = 4, TWTY_FIXED32 = 7;
+    const ushort TWTY_UINT16 = 4, TWTY_BOOL = 6, TWTY_FIXED32 = 7;
+    const ushort CAP_INDICATORS = 0x100B;
     const ushort ICAP_PIXELTYPE = 0x0101, ICAP_UNITS = 0x0102, ICAP_BRIGHTNESS = 0x1101,
         ICAP_XRESOLUTION = 0x1118, ICAP_YRESOLUTION = 0x1119;
     const int IDENTITY_SIZE = 156;
@@ -312,6 +314,7 @@ static class Twain
                     for (int r = 0; r < chunkRows; r++)
                         Marshal.Copy(IntPtr.Add(buf, r * bytesPerRow), data, (start + r) * stride, copy);
                     y = start + chunkRows;
+                    if (height > 0) ReportProgress((int)(100L * Math.Min(y, height) / height));
                 }
                 if (rc == TWRC_XFERDONE) break;
             }
@@ -400,6 +403,8 @@ static class Twain
             SetCap(dsId, ICAP_YRESOLUTION, TWTY_FIXED32, Fix32(dpi));
             SetCap(dsId, 0x0001 /*CAP_XFERCOUNT*/, 3 /*INT16*/, 1);
             SetBrightness(dsId, brightness);
+            // 드라이버의 진행 창을 끈다(진행률은 앱이 표시). 지원하지 않는 드라이버면 예전처럼 창이 나온다
+            if (!showUi) SetCap(dsId, CAP_INDICATORS, TWTY_BOOL, 0);
             bool memMode = Environment.GetEnvironmentVariable("SCAN_NATIVE") != "1" && SetCap(dsId, 0x0103 /*ICAP_XFERMECH*/, TWTY_UINT16, 2 /*TWSX_MEMORY*/);
 
             Marshal.WriteInt16(ui, 0, (short)(showUi ? 1 : 0));        // ShowUI
@@ -481,6 +486,14 @@ static class Twain
             else sb.Append(c);
         }
         return sb.Append('"').ToString();
+    }
+
+    static int lastPercent = -1;
+    static void ReportProgress(int percent)
+    {
+        if (percent <= lastPercent) return;
+        lastPercent = percent;
+        Out("PROGRESS " + percent);
     }
 
     static Stream stdout = Console.OpenStandardOutput();

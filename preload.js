@@ -4,6 +4,12 @@ contextBridge.exposeInMainWorld('scanApi', {
   openImages: () => ipcRenderer.invoke('open-images'),
   listScanners: () => ipcRenderer.invoke('list-scanners'),
   scanImage: (opts) => ipcRenderer.invoke('scan-image', opts),
+  /** 스캔 진행률(0~100)을 받는다. 구독을 끝내는 함수를 돌려준다 */
+  onScanProgress: (callback) => {
+    const listener = (event, percent) => callback(percent);
+    ipcRenderer.on('scan-progress', listener);
+    return () => ipcRenderer.removeListener('scan-progress', listener);
+  },
   getMemory: () => ipcRenderer.invoke('get-memory'),
   cancelScan: () => ipcRenderer.invoke('cancel-scan'),
   chooseSavePath: (defaultName) => ipcRenderer.invoke('choose-save-path', defaultName),

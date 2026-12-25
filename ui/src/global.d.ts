@@ -4,6 +4,8 @@ interface ScanApi {
   openImages(): Promise<{ name: string; data: Uint8Array }[]>
   listScanners(): Promise<{ id: string; name: string }[]>
   scanImage(opts: { deviceId: string; dpi: number; brightness: number }): Promise<Uint8Array>
+  /** 스캔 진행률(0~100, TWAIN 만). 구독을 끝내는 함수를 돌려준다 */
+  onScanProgress(callback: (percent: number) => void): () => void
   getMemory(): Promise<number>
   cancelScan(): Promise<void>
   chooseSavePath(defaultName: string): Promise<string | null>

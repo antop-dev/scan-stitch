@@ -6,6 +6,8 @@ import { Label } from '@/components/ui/label'
 import { Progress } from '@/components/ui/progress'
 import { Separator } from '@/components/ui/separator'
 import { TooltipProvider } from '@/components/ui/tooltip'
+import { BusyOverlay } from '@/components/busy-overlay'
+import { Toaster, type Toast } from '@/components/toaster'
 import { FileList } from '@/components/file-list'
 import { LogConsole, logToText } from '@/components/log-console'
 import { IconButton } from '@/components/icon-button'
@@ -18,6 +20,8 @@ import { cn } from '@/lib/utils'
 import type { Item, LogLevel, LogLine, StatusKind } from '@/types'
 
 const MAX_LOG_LINES = 5000
+const MAX_TOASTS = 1 // 여러 개를 쌓으면 결과 툴바의 버튼을 가리므로 최신 것만 보여준다
+const TOAST_MS = 3500
 
 /** 일치도 기준: 이 값 이상으로 닮은 이미지 쌍만 "같은 곳을 겹쳐 찍은 것"으로 본다 (합성 모듈 기본값과 같게 유지) */
 const DEFAULT_MIN_SCORE = 0.5
@@ -50,7 +54,12 @@ export default function App() {
   const [minScore, setMinScoreState] = useState(loadMinScore)
   const [progress, setProgress] = useState<{ value: number; text: string } | null>(null)
   const [status, setStatusState] = useState<{ text: string; kind?: StatusKind }>({ text: '' })
+  const [deskewing, setDeskewing] = useState(false)
+  const [toasts, setToasts] = useState<Toast[]>([])
+  const nextToastId = useRef(1)
   const [scanning, setScanning] = useState(false)
+  /** 스캔 진행률(0~100). null = 아직 모름(준비 중이거나 진행률을 알려주지 않는 스캐너) */
+  const [scanPct, setScanPct] = useState<number | null>(null)
   const [dragOver, setDragOver] = useState(false)
   const [memory, setMemory] = useState<number | null>(null)
   const scanCount = useRef(0)
@@ -87,7 +96,19 @@ export default function App() {
     busyRef.current = v
     setBusyState(v)
   }
+  /** 오른쪽 위 토스트. 잠시 뒤 스스로 사라진다 */
+  const toast = (text: string) => {
+    const id = nextToastId.current++
+    setToasts((prev) => [...prev, { id, text }].slice(-MAX_TOASTS))
+    setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== id)), TOAST_MS)
+  }
+  /** 하단 상태 표시줄 */
   const setStatus = (text: string, kind?: StatusKind) => setStatusState({ text, kind })
+  /** 작업 완료를 상태 표시줄과 토스트로 함께 알린다 */
+  const notifyDone = (text: string) => {
+    setStatus(text, 'ok')
+    toast(text)
+  }
 
   /* ------------------------------------------------------------------ 로그 */
 
@@ -153,20 +174,33 @@ export default function App() {
   async function runScan(settings: ScanSettings) {
     if (scanning || busyRef.current) return
     setScanning(true)
+    setScanPct(null)
     setStatus('스캔 중입니다… 스캐너가 동작을 마칠 때까지 기다려 주세요.')
     const started = Date.now()
+    let firstData = 0
+    let lastData = 0
+    const stopProgress = window.scanApi.onScanProgress((percent) => {
+      lastData = Date.now()
+      firstData ||= lastData
+      setScanPct(percent)
+    })
     appendLog(
       'info',
       `===== 스캔 시작 (${new Date().toLocaleString()}) ===== 장치=${settings.deviceId}, ${settings.dpi}DPI, 밝기=${settings.brightness}`
     )
     try {
       const bytes = await window.scanApi.scanImage(settings)
+      if (firstData) {
+        const sec = (t: number) => ((t - started) / 1000).toFixed(1)
+        appendLog('detail', `[스캔 진행] 첫 데이터 ${sec(firstData)}초, 마지막 데이터 ${sec(lastData)}초`)
+      }
       scanCount.current += 1
       const name = `스캔 ${scanCount.current}`
       const before = itemsRef.current.length
       await addBlobs([{ name, blob: new Blob([bytes as BlobPart], { type: 'image/png' }) }], 'scan')
       if (itemsRef.current.length > before) {
         if (settings.sound) void playDone()
+        toast(`스캔을 완료했습니다: ${name}`)
         const it = itemsRef.current[itemsRef.current.length - 1]
         appendLog('ok', `[스캔 완료] ${name} ${it.width}×${it.height}px, ${formatSize(bytes.length)}, ${((Date.now() - started) / 1000).toFixed(1)}초`)
       } else {
@@ -188,6 +222,7 @@ export default function App() {
       setLogOpen(true)
       setStatus('스캔에 실패했습니다. 자세한 내용은 로그를 확인하세요.', 'error')
     } finally {
+      stopProgress()
       setScanning(false)
     }
   }
@@ -215,7 +250,7 @@ export default function App() {
       setStatus('저장하는 중…')
       const blob = await encodeItem(item, /\.jpe?g$/i.test(filePath) ? 'image/jpeg' : 'image/png')
       await window.scanApi.writeFile(filePath, new Uint8Array(await blob.arrayBuffer()))
-      setStatus(`저장했습니다: ${filePath}`, 'ok')
+      notifyDone(`저장했습니다: ${filePath}`)
     } catch (e) {
       setStatus('저장에 실패했습니다: ' + (e as Error).message, 'error')
     }
@@ -262,6 +297,7 @@ export default function App() {
       workerRef.current = null
     }
     setBusy(false)
+    setDeskewing(false)
     setProgress(null)
   }
 
@@ -352,12 +388,16 @@ export default function App() {
       )
     } else if (snapshot.length === 1) {
       setStatus('이미지가 1장뿐이라 합성 없이 그대로 표시했습니다.')
+      toast('이미지 처리를 완료했습니다.')
+    } else {
+      toast(`이미지 ${msg.placements.length}장을 합쳤습니다. (${msg.width} × ${msg.height}px)`)
     }
     finishRun()
   }
 
   function cancelRun() {
     if (!busyRef.current) return
+    resultRef.current?.cancelDeskew()
     finishRun()
     appendLog('warn', '[취소] 사용자가 작업을 취소했습니다')
     setStatus('작업을 취소했습니다.')
@@ -413,6 +453,7 @@ export default function App() {
       addFiles,
       runStitch,
       applyCrop: () => resultRef.current?.applyCrop(),
+      deskew: () => resultRef.current?.deskew(),
       resetCrop: () => resultRef.current?.resetCrop(),
       setCrop: (r: { x: number; y: number; w: number; h: number } | null) => resultRef.current?.setCrop(r),
       getState: () => ({
@@ -425,7 +466,8 @@ export default function App() {
 
   return (
     <TooltipProvider delayDuration={300}>
-      <div className="flex h-full flex-col">
+      {/* 수평 보정 중에는 뒤쪽 화면을 키보드로도 조작할 수 없게 한다 */}
+      <div className="flex h-full flex-col" inert={deskewing}>
         <header className="shrink-0 border-b px-5 pt-3.5 pb-2.5">
           <div>
             <h1 className="m-0 text-xl font-semibold">스캔 이미지 합치기</h1>
@@ -558,6 +600,15 @@ export default function App() {
               </Button>
             </div>
 
+            {scanning && (
+              <div id="scan-progress" className="mt-3">
+                <Progress value={scanPct ?? 0} className={scanPct === null ? 'animate-pulse' : undefined} />
+                <div id="scan-progress-text" className="mt-1.5 text-xs text-muted-foreground tabular-nums">
+                  {scanPct === null ? '스캐너가 동작하는 중…' : scanPct < 100 ? `스캔 중… ${scanPct}%` : '스캔한 이미지를 처리하는 중…'}
+                </div>
+              </div>
+            )}
+
             {progress && (
               <div id="progress-wrap" className="mt-3">
                 <Progress id="progress-bar" value={Math.round(progress.value * 100)} />
@@ -571,7 +622,10 @@ export default function App() {
           <SplitHandle value={leftPct} onChange={setLeftPct} />
 
           <div id="output-panel" className="flex min-h-0 min-w-0 flex-col gap-3.5">
-            <ResultPanel ref={resultRef} busy={busy} onStatus={setStatus} />
+            <ResultPanel ref={resultRef} busy={busy} onStatus={setStatus} onDone={notifyDone} onLog={appendLog} onDeskewing={(v) => {
+              setBusy(v)
+              setDeskewing(v)
+            }} />
             <LogConsole
               lines={logs}
               open={logOpen}
@@ -602,6 +656,8 @@ export default function App() {
           </span>
         </footer>
       </div>
+      {deskewing && <BusyOverlay text={status.text} onCancel={cancelRun} />}
+      <Toaster toasts={toasts} />
     </TooltipProvider>
   )
 }

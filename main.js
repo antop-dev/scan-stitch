@@ -48,7 +48,11 @@ ipcMain.handle('open-images', async (event) => {
 });
 
 ipcMain.handle('list-scanners', () => scanner.listScanners());
-ipcMain.handle('scan-image', (event, opts) => scanner.scan(opts || {}));
+ipcMain.handle('scan-image', (event, opts) =>
+  scanner.scan(opts || {}, (percent) => {
+    if (!event.sender.isDestroyed()) event.sender.send('scan-progress', percent);
+  })
+);
 // 앱 전체(메인+렌더러+GPU 등 모든 프로세스)의 메모리 사용량(바이트)
 ipcMain.handle('get-memory', () => {
   let total = 0;

@@ -3,7 +3,7 @@
  * 숨겨진 창에서 실제 화면(index.html)에 이미지를 올리고 "이미지 합치기"를 실행한 뒤
  * 결과 이미지(result.png)와 화면 스크린샷(screenshot.png)을 저장한다.
  */
-const { app, BrowserWindow } = require('electron');
+const { app, BrowserWindow, ipcMain } = require('electron');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -30,6 +30,16 @@ app.whenReady().then(async () => {
         sandbox: true,
         offscreen: true, // 숨긴 창에서도 화면이 계속 갱신되도록
       },
+    });
+    // 스캐너 없이 스캔 진행률 표시와 완료 토스트를 확인하기 위한 가짜 장치 (첫 입력 이미지를 스캔 결과로 돌려준다)
+    ipcMain.handle('list-scanners', () => [{ id: 'twain:selftest', name: 'selftest' }]);
+    ipcMain.handle('scan-image', async (event) => {
+      await sleep(300);
+      for (const p of [10, 55]) event.sender.send('scan-progress', p);
+      await sleep(900);
+      event.sender.send('scan-progress', 100);
+      await sleep(300);
+      return new Uint8Array(fs.readFileSync(inputs[0]));
     });
     const errors = [];
     win.webContents.on('console-message', (e, level, message) => {
@@ -67,6 +77,8 @@ app.whenReady().then(async () => {
       if (!state.busy) break;
       if (Date.now() - t0 > 300000) throw new Error('시간 초과');
     }
+    const doneToast = await win.webContents.executeJavaScript('document.getElementById("toasts").textContent');
+    if (state.hasResult && !/합쳤습니다|처리를 완료/.test(doneToast)) throw new Error('합치기 완료 토스트가 없습니다: ' + doneToast);
     console.log('걸린 시간(ms):', Date.now() - t0, JSON.stringify(state));
     const status = await win.webContents.executeJavaScript(
       'document.getElementById("status").textContent + " | " + document.getElementById("result-info").textContent'
@@ -142,7 +154,7 @@ app.whenReady().then(async () => {
     if (st.width !== before.width || st.height !== before.height || st.canReset) throw new Error('원래대로 되돌리기가 실패했습니다.');
 
     // ---- 없어져야 할 UI(좌표 입력칸, 크기 조절 카드 등) ----
-    const gone = await ev(`['opt-score','size-bar','size-info','sel-info','crop-x','crop-y','crop-w','crop-h','btn-crop-all','btn-crop-cancel','crop-bar','resize-bar','res-w','btn-res-apply','btn-res-in','btn-res-out']
+    const gone = await ev(`['size-bar','size-info','sel-info','crop-x','crop-y','crop-w','crop-h','btn-crop-all','btn-crop-cancel','crop-bar','resize-bar','res-w','btn-res-apply','btn-res-in','btn-res-out']
       .filter((id) => document.getElementById(id))`);
     if (gone.length) throw new Error('없어야 할 요소가 남아 있습니다: ' + gone.join(', '));
     if (await ev('document.querySelectorAll("select").length')) throw new Error('일치도 기준 콤보박스가 남아 있습니다.');
@@ -161,12 +173,20 @@ app.whenReady().then(async () => {
     }
     if (!sizeText.includes(`${st.width} × ${st.height}`)) throw new Error('상단 정보의 크기가 다릅니다: ' + sizeText);
     if (!/^보기 배율: \d+%$/.test(viewText)) throw new Error('상단 보기 배율 표시가 다릅니다: ' + viewText);
-    const labels = await ev(`['btn-zoom','btn-crop','btn-save'].map((id) => {
+    const labels = await ev(`['btn-zoom','btn-crop','btn-copy'].map((id) => {
       const b = document.getElementById(id);
       return id + ':' + b.textContent.trim().length + ':' + !!b.querySelector('svg') + ':' + !!b.getAttribute('aria-label');
     })`);
     console.log('아이콘 버튼:', labels.join(' '));
     if (labels.some((l) => !/:0:true:true$/.test(l))) throw new Error('아이콘 전용 버튼이 아닙니다: ' + labels.join(' '));
+    // 수평보정(툴바 첫 버튼)과 저장은 아이콘과 글자를 함께 보여준다
+    const textButtons = await ev(`['btn-deskew','btn-save'].map((id) => {
+      const b = document.getElementById(id);
+      return b.textContent.trim() + ':' + !!b.querySelector('svg') + ':' + b.disabled;
+    }).join(' ')`);
+    if (textButtons !== '수평보정:true:false 저장:true:false') throw new Error('수평보정/저장 버튼이 다릅니다: ' + textButtons);
+    const firstBtn = await ev('document.getElementById("btn-save").parentElement.querySelector("button").id');
+    if (firstBtn !== 'btn-deskew') throw new Error('툴바의 첫 버튼이 수평보정이 아닙니다: ' + firstBtn);
     const doneMsg = await ev('document.getElementById("status").textContent');
     if (doneMsg.includes('합치기를 완료')) throw new Error('합치기 완료 안내가 남아 있습니다.');
     // ---- 하단 상태 표시줄: 화면 맨 아래에 하나만 있고 상태 메시지가 여기에 나온다 ----
@@ -185,6 +205,141 @@ app.whenReady().then(async () => {
     await sleep(200);
     st = await ev('window.scanApp.getState()');
     if (st.width !== before.width || st.height !== before.height) throw new Error('크기 조절 후 원래대로가 실패했습니다.');
+
+    // ---- 수평보정: 끝까지 실행되고(글자가 없으면 안내만), 원래대로 되돌릴 수 있다 ----
+    const toasts = () => ev(`[...document.querySelectorAll('#toasts > *')].map((t) => t.textContent).join(' / ')`);
+    const overlay = () => ev(`!!document.getElementById('busy-overlay') + ':' + !!document.querySelector('[inert]')`);
+    // 작업 중 반투명 표시가 뜨고, 취소하면 이미지는 그대로 남는다
+    await ev('document.getElementById("btn-deskew").click(); 0');
+    if ((await overlay()) !== 'true:true') throw new Error('수평보정 중 작업 표시가 없습니다.');
+    await ev('document.getElementById("btn-overlay-cancel").click(); 0');
+    await sleep(600);
+    st = await ev('window.scanApp.getState()');
+    if (st.busy || st.canReset || (await overlay()) !== 'false:false') throw new Error('수평보정 취소가 동작하지 않습니다.');
+    await ev('document.getElementById("btn-deskew").click(); 0');
+    await sleep(150); // 표시가 화면에 그려질 때까지
+    fs.writeFileSync(path.join(outDir, 'deskewing.png'), (await win.webContents.capturePage()).toPNG());
+    const tDeskew = Date.now();
+    do {
+      await sleep(200);
+      st = await ev('window.scanApp.getState()');
+      if (Date.now() - tDeskew > 120000) throw new Error('수평보정 시간 초과');
+    } while (st.busy);
+    await sleep(300);
+    const deskewMsg = await ev('document.getElementById("status").textContent');
+    console.log('수평보정:', st.width + 'x' + st.height, '|', deskewMsg);
+    if (!/수평을 맞췄습니다|이미 수평|찾지 못해/.test(deskewMsg)) throw new Error('수평보정이 동작하지 않습니다: ' + deskewMsg);
+    if ((await overlay()) !== 'false:false') throw new Error('수평보정이 끝났는데 작업 표시가 남아 있습니다.');
+    if (!(await toasts()).includes(deskewMsg)) throw new Error('수평보정 토스트가 없습니다: ' + (await toasts()));
+    fs.writeFileSync(path.join(outDir, 'deskewed.png'), (await win.webContents.capturePage()).toPNG());
+    if (st.canReset) {
+      await ev('window.scanApp.resetCrop(); 0');
+      await sleep(200);
+      st = await ev('window.scanApp.getState()');
+      if (st.width !== before.width || st.height !== before.height) throw new Error('수평보정 후 원래대로가 실패했습니다.');
+    }
+
+    // ---- 실행 취소(Ctrl+Z) / 다시 실행(Ctrl+Y): 실제 키 입력으로 크기와 픽셀을 확인 ----
+    const key = async (keyCode) => {
+      win.webContents.sendInputEvent({ type: 'keyDown', keyCode, modifiers: ['control'] });
+      win.webContents.sendInputEvent({ type: 'keyUp', keyCode, modifiers: ['control'] });
+      await sleep(300);
+    };
+    const snap = () => ev(`(async () => {
+      const c = document.getElementById('result-canvas');
+      const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+      const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', d));
+      const s = window.scanApp.getState();
+      return [c.width + 'x' + c.height, Array.from(hash.slice(0, 6)).join('.'), s.canReset].join(' ');
+    })()`);
+    const same = async (want, what) => {
+      const got = await snap();
+      if (got !== want) throw new Error(`${what}: 기대 ${want}, 실제 ${got}`);
+    };
+    await ev(`window.scanApp.setCrop({ x: 10, y: 20, w: ${Math.floor(before.width / 2)}, h: ${Math.floor(before.height / 2)} }); 0`);
+    const s0 = await snap();
+    await ev('window.scanApp.applyCrop(); 0');
+    await sleep(200);
+    const s1 = await snap();
+    await ev('document.getElementById("btn-half").focus(); document.getElementById("btn-half").click(); 0');
+    await sleep(500);
+    const s2 = await snap();
+    if (s0 === s1 || s1 === s2) throw new Error('편집이 적용되지 않았습니다.');
+    await key('Z'); await same(s1, '실행 취소 1');
+    await key('Z'); await same(s0, '실행 취소 2');
+    await key('Y'); await same(s1, '다시 실행 1');
+    await key('Y'); await same(s2, '다시 실행 2');
+    await ev('window.scanApp.resetCrop(); 0');
+    await sleep(200);
+    await same(s0, '원래대로');
+    await key('Z'); await same(s2, '원래대로를 실행 취소');
+    await key('Z'); await same(s1, '실행 취소 3');
+    await ev('document.getElementById("btn-75").click(); 0');
+    await sleep(500);
+    const s3 = await snap();
+    if ((await ev('window.scanApp.getState()')).canRedo) throw new Error('새로 편집하면 다시 실행 이력이 비워져야 합니다.');
+    await key('Y'); await same(s3, '다시 실행할 것이 없음');
+    await key('Z'); await same(s1, '실행 취소 4');
+    await key('Z'); await same(s0, '실행 취소 5');
+    console.log('실행 취소/다시 실행: 통과');
+
+    // ---- 저장(Ctrl+S): 저장 대화상자만 가짜로 바꿔 실제로 넘어온 파일 내용을 확인 ----
+    const savePath = path.join(outDir, 'saved.png');
+    let asked = 0;
+    let saved = null;
+    ipcMain.handle('choose-save-path', async () => { asked++; await sleep(600); return savePath; });
+    ipcMain.handle('write-file', (e, filePath, bytes) => { saved = { filePath, bytes: Buffer.from(bytes) }; return true; });
+    await key('S');
+    await key('S'); // 대화상자가 떠 있는 동안 또 눌러도 한 번만 저장한다
+    for (let i = 0; !saved && i < 100; i++) await sleep(100);
+    await sleep(300);
+    if (!saved || asked !== 1 || saved.filePath !== savePath) throw new Error(`Ctrl+S 저장이 다릅니다: 요청 ${asked}번, 저장 ${!!saved}`);
+    fs.writeFileSync(savePath, saved.bytes);
+    const png = saved.bytes;
+    if (png.toString('latin1', 1, 4) !== 'PNG' || png.readUInt32BE(16) !== before.width || png.readUInt32BE(20) !== before.height) {
+      throw new Error('Ctrl+S 로 저장한 이미지가 결과와 다릅니다.');
+    }
+    console.log('Ctrl+S 저장: 통과');
+
+    // ---- 토스트: 저장/복사/되돌리기 알림이 뜨고, 잠시 뒤 사라진다 ----
+    if (!/저장했습니다/.test(await toasts())) throw new Error('저장 토스트가 없습니다: ' + (await toasts()));
+    ipcMain.handle('copy-image', () => true);
+    await ev('document.getElementById("btn-copy").click(); 0');
+    for (let i = 0; !/클립보드로 복사했습니다/.test(await toasts()); i++) {
+      if (i > 50) throw new Error('복사 토스트가 없습니다: ' + (await toasts()));
+      await sleep(100);
+    }
+    await sleep(3800);
+    await ev('document.getElementById("btn-half").click(); 0');
+    await sleep(300);
+    await ev('window.scanApp.setCrop({ x: 0, y: 0, w: 50, h: 50 }); window.scanApp.applyCrop(); 0');
+    await sleep(300);
+    if (await toasts()) throw new Error('자르기/크기 줄이기는 토스트를 띄우지 않아야 합니다: ' + (await toasts()));
+    await ev('window.scanApp.resetCrop(); 0');
+    await sleep(300);
+    const shown = await toasts();
+    if (!/편집하기 전의/.test(shown)) throw new Error('되돌리기 토스트가 없습니다: ' + shown);
+    fs.writeFileSync(path.join(outDir, 'toasts.png'), (await win.webContents.capturePage()).toPNG());
+    await sleep(4000);
+    if (await toasts()) throw new Error('토스트가 사라지지 않습니다: ' + (await toasts()));
+    console.log('토스트:', shown);
+
+    // ---- 스캔: 앱 안에 진행률이 나오고, 끝나면 사라지며 토스트가 뜬다 ----
+    const itemsBefore = (await ev('window.scanApp.getState()')).items;
+    const scanText = () => ev('(document.getElementById("scan-progress-text") || {}).textContent || ""');
+    await ev('document.getElementById("btn-scan").click(); 0');
+    await sleep(100);
+    const scanStart = await scanText();
+    await sleep(700);
+    const scanMid = await scanText();
+    fs.writeFileSync(path.join(outDir, 'scanning.png'), (await win.webContents.capturePage()).toPNG());
+    for (let i = 0; (await scanText()) || !(await toasts()).includes('스캔을 완료했습니다'); i++) {
+      if (i > 50) throw new Error('스캔이 끝나지 않거나 완료 토스트가 없습니다: ' + (await toasts()));
+      await sleep(100);
+    }
+    if (!scanStart.includes('동작하는 중') || !scanMid.includes('55%')) throw new Error(`스캔 진행률 표시가 다릅니다: "${scanStart}" "${scanMid}"`);
+    if ((await ev('window.scanApp.getState()')).items !== itemsBefore + 1) throw new Error('스캔한 이미지가 추가되지 않았습니다.');
+    console.log('스캔 진행률: 통과');
 
     console.log('저장 위치:', outDir);
     if (errors.length) console.log('콘솔 오류:', errors);

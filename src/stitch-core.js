@@ -1616,5 +1616,5 @@
     return Object.assign(result, composed);
   }
 
-  return { stitch, align, compose, grayAndMask, prepare, coarseMatch, refineMatch, fft2d, STRICT_MIN_SCORE };
+  return { stitch, align, compose, sampleLanczos, grayAndMask, prepare, coarseMatch, refineMatch, fft2d, STRICT_MIN_SCORE };
 });

@@ -8,18 +8,21 @@ import {
   type PointerEvent as ReactPointerEvent,
   type Ref,
 } from 'react'
-import { ClipboardCopy, Crop, Maximize2, Minimize2, Save, Undo2 } from 'lucide-react'
+import { Baseline, ClipboardCopy, Crop, Maximize2, Minimize2, Save, Undo2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { IconButton } from '@/components/icon-button'
 import { MAX_CANVAS_PIXELS, resampled } from '@/lib/images'
 import { cn } from '@/lib/utils'
-import type { CropRect, StatusKind } from '@/types'
+import type { CropRect, LogLevel, StatusKind } from '@/types'
 
 export interface ResultHandle {
   show(img: { width: number; height: number; data: { buffer: ArrayBuffer } }, baseInfo: string): void
   clear(): void
   applyCrop(): void
   resetCrop(): void
+  deskew(): void
+  /** 진행 중인 수평 보정을 중단한다 (결과 이미지는 그대로) */
+  cancelDeskew(): void
   setCrop(r: CropRect | null): void
   getState(): {
     hasResult: boolean
@@ -28,14 +31,31 @@ export interface ResultHandle {
     width: number
     height: number
     canReset: boolean
+    canUndo: boolean
+    canRedo: boolean
   }
 }
 
 interface Props {
   busy: boolean
   onStatus: (text: string, kind?: StatusKind) => void
+  /** 작업 완료: 상태 표시줄과 토스트로 함께 알린다 */
+  onDone: (text: string) => void
+  onLog: (level: LogLevel, text: string) => void
+  /** 수평 보정이 시작/종료될 때 앱 전체의 작업 중 상태를 바꾼다 */
+  onDeskewing: (busy: boolean) => void
   ref?: Ref<ResultHandle>
 }
+
+/** deskew-worker.js 가 보내는 메시지. image 가 null 이면 보정할 필요가 없거나 글자를 찾지 못한 것 */
+type DeskewMessage =
+  | { type: 'progress'; value: number }
+  | { type: 'error'; message: string }
+  | {
+      type: 'done'
+      skew: { angle: number; confidence: number; glyphs: number; found: boolean }
+      image: { width: number; height: number; data: Uint8ClampedArray<ArrayBuffer> } | null
+    }
 
 type Mode = 'new' | 'move' | 'n' | 's' | 'e' | 'w' | 'nw' | 'ne' | 'sw' | 'se'
 
@@ -50,6 +70,16 @@ interface Drag {
   edge?: boolean
 }
 
+/** 편집 이력 한 칸. canvas 는 만든 뒤 고치지 않는다 */
+interface Snapshot {
+  canvas: HTMLCanvasElement
+  edited: boolean
+  /** 이 상태와 다음 상태 사이에 한 작업 (안내 문구용) */
+  action: string
+}
+
+/** 실행 취소/다시 실행용으로 보관하는 픽셀 수 한도 (약 512MB). 넘으면 오래된 것부터 버리되 최소 한 단계는 남긴다 */
+const MAX_HISTORY_PIXELS = MAX_CANVAS_PIXELS / 2
 const MIN_CROP = 1
 const HIT_PX = 9 // 화면 기준 모서리·변 판정 범위
 const CURSORS: Record<Mode, string> = {
@@ -59,7 +89,7 @@ const CURSORS: Record<Mode, string> = {
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v))
 
-export function ResultPanel({ busy, onStatus, ref }: Props) {
+export function ResultPanel({ busy, onStatus, onDone, onLog, onDeskewing, ref }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const previewRef = useRef<HTMLDivElement>(null)
   const layerRef = useRef<HTMLDivElement>(null)
@@ -78,12 +108,20 @@ export function ResultPanel({ busy, onStatus, ref }: Props) {
   const hasResultRef = useRef(false)
   const cropRef = useRef<CropRect | null>(null)
   const dragRef = useRef<Drag | null>(null)
-  /** 자르기/크기 조절 전 원본 ("원래대로"용) */
+  const deskewWorkerRef = useRef<Worker | null>(null)
+  const deskewTimerRef = useRef(0)
+  const editedRef = useRef(false)
+  const savingRef = useRef(false)
+  const undoRef = useRef<Snapshot[]>([])
+  const redoRef = useRef<Snapshot[]>([])
+  /** 편집 전 원본 ("원래대로"용). 처음 편집할 때 만들고, 이력의 편집 전 상태도 이것을 함께 쓴다 */
   const uncroppedRef = useRef<HTMLCanvasElement | null>(null)
   const busyRef = useRef(busy)
   busyRef.current = busy
   const onStatusRef = useRef(onStatus)
   onStatusRef.current = onStatus
+  const onDoneRef = useRef(onDone)
+  onDoneRef.current = onDone
 
   /** 캔버스의 화면 위치에 맞춰 덮개와 선택 상자를 배치하고 보기 배율을 갱신 */
   const layoutCrop = useCallback(() => {
@@ -148,16 +186,88 @@ export function ResultPanel({ busy, onStatus, ref }: Props) {
     layoutCrop()
   }, [hasResult, size, zoom, hasSel, layoutCrop])
 
-  /** 자르기/크기 조절 직전 이미지를 한 번만 보관 */
-  const keepOriginal = () => {
+  const markEdited = (v: boolean) => {
+    editedRef.current = v
+    setEdited(v)
+  }
+
+  /** 지금 이미지를 이력에 넣을 형태로 보관한다 */
+  const snapshot = (action: string): Snapshot => {
     const canvas = canvasRef.current!
-    if (uncroppedRef.current) return
+    const wasEdited = editedRef.current
+    if (!wasEdited && uncroppedRef.current) return { canvas: uncroppedRef.current, edited: false, action }
     const keep = document.createElement('canvas')
     keep.width = canvas.width
     keep.height = canvas.height
     keep.getContext('2d')!.drawImage(canvas, 0, 0)
-    uncroppedRef.current = keep
-    setEdited(true)
+    if (!wasEdited) uncroppedRef.current = keep
+    return { canvas: keep, edited: wasEdited, action }
+  }
+
+  /** 버리는 이력의 픽셀 메모리를 바로 돌려준다 (원본은 "원래대로"가 계속 쓴다) */
+  const release = (s: Snapshot) => {
+    if (s.canvas !== uncroppedRef.current) s.canvas.width = s.canvas.height = 0
+  }
+
+  const trimHistory = () => {
+    const undo = undoRef.current
+    const redo = redoRef.current
+    const cost = (s: Snapshot) => (s.canvas === uncroppedRef.current ? 0 : s.canvas.width * s.canvas.height)
+    let total = [...undo, ...redo].reduce((sum, s) => sum + cost(s), 0)
+    // 두 배열 모두 앞쪽이 지금 상태에서 가장 먼 이력이다
+    for (const list of [undo, redo]) {
+      while (total > MAX_HISTORY_PIXELS && list.length > 1) {
+        const old = list.shift()!
+        total -= cost(old)
+        release(old)
+      }
+    }
+  }
+
+  const clearHistory = () => {
+    uncroppedRef.current = null
+    for (const s of [...undoRef.current, ...redoRef.current]) release(s)
+    undoRef.current = []
+    redoRef.current = []
+  }
+
+  /** 이미지를 바꾸기 직전에 부른다: 지금 상태를 실행 취소 이력에 넣고 다시 실행 이력은 비운다 */
+  const beginEdit = (action: string) => {
+    undoRef.current.push(snapshot(action))
+    redoRef.current.forEach(release)
+    redoRef.current = []
+    trimHistory()
+    markEdited(true)
+  }
+
+  const drawImage = (src: HTMLCanvasElement) => {
+    const canvas = canvasRef.current!
+    canvas.width = src.width
+    canvas.height = src.height
+    canvas.getContext('2d')!.drawImage(src, 0, 0)
+    dragRef.current = null
+    setSize({ w: src.width, h: src.height })
+    updateCrop(null)
+  }
+
+  /** 실행 취소(Ctrl+Z) / 다시 실행(Ctrl+Y) */
+  const stepHistory = (dir: 'undo' | 'redo') => {
+    // 처리 중이거나 마우스로 영역을 끌고 있을 때는 이미지를 바꾸지 않는다
+    if (!hasResultRef.current || busyRef.current || dragRef.current) return
+    const [from, to] = dir === 'undo' ? [undoRef.current, redoRef.current] : [redoRef.current, undoRef.current]
+    const name = dir === 'undo' ? '실행 취소' : '다시 실행'
+    const target = from.pop()
+    if (!target) {
+      onStatusRef.current(`${name}할 편집이 없습니다.`)
+      return
+    }
+    to.push(snapshot(target.action))
+    drawImage(target.canvas)
+    markEdited(target.edited)
+    release(target)
+    trimHistory()
+    const { width, height } = canvasRef.current!
+    onDoneRef.current(`${name}: ${target.action} (${width} × ${height}px)`)
   }
 
   const show: ResultHandle['show'] = (img, info) => {
@@ -167,11 +277,11 @@ export function ResultPanel({ busy, onStatus, ref }: Props) {
     canvas
       .getContext('2d')!
       .putImageData(new ImageData(new Uint8ClampedArray(img.data.buffer), img.width, img.height), 0, 0)
-    uncroppedRef.current = null
+    clearHistory()
     dragRef.current = null
     cropRef.current = null
     hasResultRef.current = true
-    setEdited(false)
+    markEdited(false)
     setHasSel(false)
     setZoom(null)
     setBaseInfo(info)
@@ -181,11 +291,11 @@ export function ResultPanel({ busy, onStatus, ref }: Props) {
 
   const clear: ResultHandle['clear'] = () => {
     hasResultRef.current = false
-    uncroppedRef.current = null
+    clearHistory()
     dragRef.current = null
     cropRef.current = null
     if (previewRef.current) previewRef.current.style.cursor = ''
-    setEdited(false)
+    markEdited(false)
     setHasSel(false)
     setSize({ w: 0, h: 0 })
     setHasResult(false)
@@ -195,14 +305,14 @@ export function ResultPanel({ busy, onStatus, ref }: Props) {
   const applyCrop = () => {
     const canvas = canvasRef.current!
     const crop = cropRef.current
-    if (!hasResultRef.current || !crop) return
+    if (!hasResultRef.current || !crop || busyRef.current) return
     const { x, y, w, h } = crop
     if (w === canvas.width && h === canvas.height) {
       updateCrop(null)
       onStatusRef.current('전체 영역이 선택되어 자르지 않았습니다.')
       return
     }
-    keepOriginal()
+    beginEdit('자르기')
     const piece = canvas.getContext('2d')!.getImageData(x, y, w, h)
     canvas.width = w
     canvas.height = h
@@ -214,18 +324,12 @@ export function ResultPanel({ busy, onStatus, ref }: Props) {
   }
 
   const resetCrop = () => {
-    const canvas = canvasRef.current!
     const orig = uncroppedRef.current
-    if (!orig || busyRef.current) return
-    dragRef.current = null
-    canvas.width = orig.width
-    canvas.height = orig.height
-    canvas.getContext('2d')!.drawImage(orig, 0, 0)
-    uncroppedRef.current = null
-    setEdited(false)
-    setSize({ w: canvas.width, h: canvas.height })
-    updateCrop(null)
-    onStatusRef.current('자르기 전의 합친 이미지로 되돌렸습니다.')
+    if (!orig || !editedRef.current || busyRef.current) return
+    beginEdit('원래대로')
+    drawImage(orig)
+    markEdited(false)
+    onDoneRef.current('편집하기 전의 합친 이미지로 되돌렸습니다.')
   }
 
   /** 실제 픽셀 크기를 바꾼다 (50% / 75% 버튼) */
@@ -239,7 +343,7 @@ export function ResultPanel({ busy, onStatus, ref }: Props) {
       onStatusRef.current(`${w} × ${h}px 는 너무 커서 만들 수 없습니다.`, 'error')
       return
     }
-    keepOriginal()
+    beginEdit('크기 조절')
     const out = resampled(canvas, w, h)
     canvas.width = w
     canvas.height = h
@@ -251,11 +355,98 @@ export function ResultPanel({ busy, onStatus, ref }: Props) {
     onStatusRef.current(`${w} × ${h}px 로 크기를 바꿨습니다. ([원래대로]로 되돌릴 수 있습니다)`, 'ok')
   }
 
+  const cancelDeskew = () => {
+    clearTimeout(deskewTimerRef.current)
+    deskewWorkerRef.current?.terminate()
+    deskewWorkerRef.current = null
+  }
+
+  /** 결과 이미지의 글줄 기울기를 찾아 수평이 되도록 돌린다 (수평보정 버튼) */
+  const deskew = () => {
+    const canvas = canvasRef.current!
+    if (!hasResultRef.current || busyRef.current) return
+    const finish = (text: string, kind?: StatusKind) => {
+      cancelDeskew()
+      onDeskewing(false)
+      if (kind === 'ok') onDoneRef.current(text)
+      else onStatusRef.current(text, kind)
+    }
+    const fail = (message: string) => {
+      onLog('error', `[수평 보정] 실패: ${message}`)
+      finish('수평 보정에 실패했습니다: ' + message, 'error')
+    }
+    busyRef.current = true
+    onDeskewing(true)
+    onStatusRef.current('글자를 기준으로 기울기를 찾는 중…')
+    // 큰 이미지는 픽셀을 읽는 동안 화면이 멈추므로, 작업 중 표시가 먼저 그려진 뒤에 시작한다
+    deskewTimerRef.current = window.setTimeout(startWorker, 60)
+
+    function startWorker() {
+      try {
+        const { width, height, data } = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height)
+        const worker = new Worker('../src/deskew-worker.js')
+        deskewWorkerRef.current = worker
+        worker.onerror = (e) => fail(e.message || '알 수 없는 오류')
+        worker.onmessage = (e: MessageEvent<DeskewMessage>) => {
+          const msg = e.data
+          if (msg.type === 'progress') {
+            onStatusRef.current(`수평으로 돌리는 중… ${Math.round(msg.value * 100)}%`)
+            return
+          }
+          if (msg.type === 'error') {
+            fail(msg.message)
+            return
+          }
+          const { skew, image } = msg
+          onLog(
+            skew.found ? 'info' : 'warn',
+            `[수평 보정] 글자 덩어리 ${skew.glyphs}개, 기울기 ${skew.angle.toFixed(2)}°, 신뢰도 ${skew.confidence.toFixed(2)} → ` +
+              (image ? '보정함' : skew.found ? '이미 수평' : '글줄을 찾지 못해 보정하지 않음')
+          )
+          if (!image) {
+            if (skew.found) finish('글자가 이미 수평이라 보정하지 않았습니다.', 'ok')
+            else finish('기울기를 판단할 만한 글자를 찾지 못해 보정하지 않았습니다.', 'error')
+            return
+          }
+          try {
+            beginEdit('수평 보정')
+            canvas.width = image.width
+            canvas.height = image.height
+            canvas.getContext('2d')!.putImageData(new ImageData(image.data, image.width, image.height), 0, 0)
+          } catch (err) {
+            fail((err as Error).message)
+            return
+          }
+          dragRef.current = null
+          setSize({ w: image.width, h: image.height })
+          updateCrop(null)
+          const dir = skew.angle > 0 ? '반시계' : '시계'
+          finish(`${dir} 방향으로 ${Math.abs(skew.angle).toFixed(2)}° 돌려 수평을 맞췄습니다. ([원래대로]로 되돌릴 수 있습니다)`, 'ok')
+        }
+        worker.postMessage({ image: { width, height, data }, maxPixels: MAX_CANVAS_PIXELS }, [data.buffer])
+      } catch (err) {
+        fail((err as Error).message)
+      }
+    }
+  }
+
   const exportBlob = (type: string, quality?: number) =>
     new Promise<Blob | null>((resolve) => canvasRef.current!.toBlob(resolve, type, quality))
 
   const saveResult = async () => {
-    if (!hasResultRef.current) return
+    // 저장 대화상자가 떠 있거나 저장 중일 때 단축키로 겹쳐 실행되지 않게 한다
+    if (!hasResultRef.current || busyRef.current || savingRef.current) return
+    savingRef.current = true
+    try {
+      await saveToFile()
+    } catch (e) {
+      onStatusRef.current('저장에 실패했습니다: ' + (e as Error).message, 'error')
+    } finally {
+      savingRef.current = false
+    }
+  }
+
+  const saveToFile = async () => {
     const filePath = await window.scanApi.chooseSavePath('합친이미지.png')
     if (!filePath) return
     const isJpeg = /\.jpe?g$/i.test(filePath)
@@ -265,12 +456,8 @@ export function ResultPanel({ busy, onStatus, ref }: Props) {
       onStatusRef.current('이미지를 인코딩하지 못했습니다.', 'error')
       return
     }
-    try {
-      await window.scanApi.writeFile(filePath, new Uint8Array(await blob.arrayBuffer()))
-      onStatusRef.current(`저장했습니다: ${filePath}`, 'ok')
-    } catch (e) {
-      onStatusRef.current('저장에 실패했습니다: ' + (e as Error).message, 'error')
-    }
+    await window.scanApi.writeFile(filePath, new Uint8Array(await blob.arrayBuffer()))
+    onDoneRef.current(`저장했습니다: ${filePath}`)
   }
 
   const copyResult = async () => {
@@ -284,7 +471,7 @@ export function ResultPanel({ busy, onStatus, ref }: Props) {
     }
     try {
       await window.scanApi.copyImage(new Uint8Array(await blob.arrayBuffer()))
-      onStatusRef.current(`${canvas.width} × ${canvas.height}px 이미지를 클립보드로 복사했습니다.`, 'ok')
+      onDoneRef.current(`${canvas.width} × ${canvas.height}px 이미지를 클립보드로 복사했습니다.`)
     } catch (e) {
       onStatusRef.current('복사에 실패했습니다: ' + (e as Error).message, 'error')
     }
@@ -295,6 +482,8 @@ export function ResultPanel({ busy, onStatus, ref }: Props) {
     clear,
     applyCrop,
     resetCrop,
+    deskew,
+    cancelDeskew,
     setCrop: (r) => updateCrop(r),
     getState: () => ({
       hasResult: hasResultRef.current,
@@ -302,7 +491,9 @@ export function ResultPanel({ busy, onStatus, ref }: Props) {
       crop: cropRef.current,
       width: canvasRef.current!.width,
       height: canvasRef.current!.height,
-      canReset: !!uncroppedRef.current,
+      canReset: editedRef.current,
+      canUndo: undoRef.current.length > 0,
+      canRedo: redoRef.current.length > 0,
     }),
   }))
 
@@ -364,7 +555,7 @@ export function ResultPanel({ busy, onStatus, ref }: Props) {
   const onPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     const canvas = canvasRef.current!
     const preview = previewRef.current!
-    if (!hasResultRef.current || e.button !== 0 || canvas.hidden) return
+    if (!hasResultRef.current || busyRef.current || e.button !== 0 || canvas.hidden) return
     const pr = preview.getBoundingClientRect()
     // 스크롤바 클릭은 무시
     if (e.clientX - pr.left >= preview.clientWidth || e.clientY - pr.top >= preview.clientHeight) return
@@ -462,6 +653,17 @@ export function ResultPanel({ busy, onStatus, ref }: Props) {
     const preview = previewRef.current
     const onKey = (e: KeyboardEvent) => {
       if (!hasResultRef.current) return
+      // 한글 입력 상태에서도 되도록 글자(key)가 아닌 자판 위치(code)로 판정한다. 버튼에 포커스가 있어도 동작한다
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && (e.code === 'KeyZ' || e.code === 'KeyY' || e.code === 'KeyS')) {
+        if (document.querySelector('[role="dialog"], #image-viewer')) return // 설정 창이나 크게 보기가 떠 있을 때는 뒤쪽 이미지를 건드리지 않는다
+        e.preventDefault()
+        if (e.code === 'KeyS') {
+          if (!e.repeat && !dragRef.current) void saveResult()
+          return
+        }
+        stepHistory(e.code === 'KeyZ' ? 'undo' : 'redo')
+        return
+      }
       // 버튼·체크박스에 포커스가 있을 때의 Enter 는 그 컨트롤이 처리한다
       if ((e.target as HTMLElement | null)?.closest?.('button, input, [role="checkbox"]')) return
       if (e.key === 'Escape') updateCrop(null)
@@ -517,6 +719,17 @@ export function ResultPanel({ busy, onStatus, ref }: Props) {
           {hasResult && viewPct !== null ? `보기 배율: ${viewPct}%` : ''}
         </span>
         <span className="flex-1" />
+        <Button
+          id="btn-deskew"
+          variant="outline"
+          size="sm"
+          title="결과 이미지의 글자를 기준으로 기울기를 찾아 수평으로 맞춥니다"
+          disabled={busy || !hasResult}
+          onClick={deskew}
+        >
+          <Baseline />
+          수평보정
+        </Button>
         <IconButton
           id="btn-zoom"
           label={zoomLabel}
@@ -571,9 +784,10 @@ export function ResultPanel({ busy, onStatus, ref }: Props) {
         <IconButton id="btn-copy" label="클립보드로 복사" disabled={busy || !hasResult} onClick={copyResult}>
           <ClipboardCopy />
         </IconButton>
-        <IconButton id="btn-save" label="저장…" disabled={busy || !hasResult} onClick={saveResult}>
+        <Button id="btn-save" size="sm" title="결과 이미지를 파일로 저장합니다 (Ctrl+S)" disabled={busy || !hasResult} onClick={saveResult}>
           <Save />
-        </IconButton>
+          저장
+        </Button>
       </div>
       <div
         id="preview"

@@ -103,7 +103,8 @@ function twainHelperPath() {
   return path.join(base, 'twain-helper.exe');
 }
 
-function runTwain(args) {
+// onProgress: 도우미가 내보내는 "PROGRESS <0..100>" 줄마다 호출 (scan 전용)
+function runTwain(args, onProgress) {
   return new Promise((resolve, reject) => {
     const exe = twainHelperPath();
     if (!fs.existsSync(exe)) return reject(new Error('TWAIN 도우미(twain-helper.exe)가 없습니다. npm run build:native 를 실행하세요.'));
@@ -111,10 +112,20 @@ function runTwain(args) {
     current = child;
     let out = '';
     let err = '';
-    child.stdout.setEncoding('utf8').on('data', (d) => (out += d));
+    let line = ''; // 아직 줄이 끝나지 않은 조각
+    child.stdout.setEncoding('utf8').on('data', (d) => {
+      const lines = (line + d).split('\n');
+      line = lines.pop();
+      for (const l of lines) {
+        const m = /^PROGRESS (\d+)\s*$/.exec(l);
+        if (!m) out += l + '\n';
+        else if (onProgress && !child.killedByUs) onProgress(Number(m[1]));
+      }
+    });
     child.stderr.setEncoding('utf8').on('data', (d) => (err += d));
     child.on('error', reject);
     child.on('close', (code, signal) => {
+      out += line;
       if (current === child) current = null;
       if (signal || child.killedByUs) return reject(new Error('스캔을 취소했습니다.'));
       if (code !== 0) return reject(new Error(err.trim() || `TWAIN 도우미 종료 코드 ${code}`));
@@ -142,7 +153,8 @@ async function listScanners() {
   return list;
 }
 
-async function scan({ deviceId, dpi, brightness }) {
+// onProgress(0..100): TWAIN 만 알려준다. WIA 는 진행률을 얻을 수 없어 호출되지 않는다
+async function scan({ deviceId, dpi, brightness }, onProgress) {
   if (process.platform !== 'win32') throw new Error('스캔 기능은 Windows 에서만 지원합니다.');
   if (typeof deviceId !== 'string' || !/^(wia|twain):./.test(deviceId)) throw new Error('스캐너가 선택되지 않았습니다.');
   const d = Math.round(Number(dpi));
@@ -153,7 +165,7 @@ async function scan({ deviceId, dpi, brightness }) {
   const outPath = path.join(os.tmpdir(), `scan-stitch-${process.pid}-${Date.now()}.png`);
   try {
     if (deviceId.startsWith('twain:')) {
-      await runTwain(['scan', deviceId.slice(6), String(d), String(b), outPath, '0']);
+      await runTwain(['scan', deviceId.slice(6), String(d), String(b), outPath, '0'], onProgress);
     } else {
       await runPowerShell(SCAN_SCRIPT, {
         SCAN_DEVICE: deviceId.slice(4),
