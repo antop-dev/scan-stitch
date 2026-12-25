@@ -1,0 +1,25 @@
+node_modules/
+dist/
+.idea
+renderer/
+native/twain-helper.exe
+temp/
+
+# 에디터 / OS
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 로그 / 환경 변수 / 빌드 캐시
+*.log
+npm-debug.log*
+.env
+.env.*
+*.tsbuildinfo
+
+# Claude Code 로컬 설정
+.claude/settings.local.json
+
+# JetBrains Junie 로컬 작업 파일
+.junie/

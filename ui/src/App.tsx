@@ -1,0 +1,607 @@
+import { useEffect, useRef, useState } from 'react'
+import { Layers, RotateCcw, Trash2, Upload } from 'lucide-react'
+import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
+import { Label } from '@/components/ui/label'
+import { Progress } from '@/components/ui/progress'
+import { Separator } from '@/components/ui/separator'
+import { TooltipProvider } from '@/components/ui/tooltip'
+import { FileList } from '@/components/file-list'
+import { LogConsole, logToText } from '@/components/log-console'
+import { IconButton } from '@/components/icon-button'
+import { SplitHandle, splitColumns, DEFAULT_LEFT_PCT } from '@/components/split-handle'
+import { ScanButton, isSoundOn, type ScanSettings } from '@/components/scan-button'
+import { ResultPanel, type ResultHandle } from '@/components/result-panel'
+import { IMAGE_NAME, MAX_CANVAS_PIXELS, encodeItem, formatSize, guessMime, loadImageData } from '@/lib/images'
+import { playDone } from '@/lib/sound'
+import { cn } from '@/lib/utils'
+import type { Item, LogLevel, LogLine, StatusKind } from '@/types'
+
+const MAX_LOG_LINES = 5000
+
+/** 일치도 기준: 이 값 이상으로 닮은 이미지 쌍만 "같은 곳을 겹쳐 찍은 것"으로 본다 (합성 모듈 기본값과 같게 유지) */
+const DEFAULT_MIN_SCORE = 0.5
+const MIN_SCORE_RANGE = { min: 0.3, max: 0.9, step: 0.05 }
+const MIN_SCORE_KEY = 'scan-stitch.minScore'
+
+function loadMinScore() {
+  try {
+    const v = Number(localStorage.getItem(MIN_SCORE_KEY))
+    if (Number.isFinite(v) && v >= MIN_SCORE_RANGE.min && v <= MIN_SCORE_RANGE.max) return v
+  } catch {
+    /* 저장소를 못 쓰는 환경이면 기본값 */
+  }
+  return DEFAULT_MIN_SCORE
+}
+
+interface DoneMessage {
+  type: 'done'
+  width: number
+  height: number
+  data: { buffer: ArrayBuffer }
+  placements: { index: number }[]
+  unmatched: number[]
+}
+
+export default function App() {
+  const [items, setItemsState] = useState<Item[]>([])
+  const [busy, setBusyState] = useState(false)
+  const [removeBg, setRemoveBg] = useState(true)
+  const [minScore, setMinScoreState] = useState(loadMinScore)
+  const [progress, setProgress] = useState<{ value: number; text: string } | null>(null)
+  const [status, setStatusState] = useState<{ text: string; kind?: StatusKind }>({ text: '' })
+  const [scanning, setScanning] = useState(false)
+  const [dragOver, setDragOver] = useState(false)
+  const [memory, setMemory] = useState<number | null>(null)
+  const scanCount = useRef(0)
+  const [logs, setLogs] = useState<LogLine[]>([])
+  const [logOpen, setLogOpen] = useState(false)
+  const nextLogId = useRef(1)
+  /** 왼쪽(스캔/업로드) 영역의 너비 비율(%) */
+  const [leftPct, setLeftPct] = useState(DEFAULT_LEFT_PCT)
+
+  const itemsRef = useRef<Item[]>([])
+  const busyRef = useRef(false)
+  const removeBgRef = useRef(true)
+  removeBgRef.current = removeBg
+  const minScoreRef = useRef(minScore)
+  minScoreRef.current = minScore
+  const setMinScore = (v: number) => {
+    const r = Math.round(v * 100) / 100
+    setMinScoreState(r)
+    try {
+      localStorage.setItem(MIN_SCORE_KEY, String(r))
+    } catch {
+      /* 저장 실패는 무시 */
+    }
+  }
+  const nextId = useRef(1)
+  const workerRef = useRef<Worker | null>(null)
+  const resultRef = useRef<ResultHandle>(null)
+
+  const setItems = (fn: (prev: Item[]) => Item[]) => {
+    itemsRef.current = fn(itemsRef.current)
+    setItemsState(itemsRef.current)
+  }
+  const setBusy = (v: boolean) => {
+    busyRef.current = v
+    setBusyState(v)
+  }
+  const setStatus = (text: string, kind?: StatusKind) => setStatusState({ text, kind })
+
+  /* ------------------------------------------------------------------ 로그 */
+
+  const logsRef = useRef<LogLine[]>([])
+  function appendLog(level: LogLevel, text: string) {
+    const line: LogLine = { id: nextLogId.current++, time: Date.now(), level, text }
+    const next = [...logsRef.current, line]
+    logsRef.current = next.length > MAX_LOG_LINES ? next.slice(next.length - MAX_LOG_LINES) : next
+    setLogs(logsRef.current)
+  }
+  function clearLogs() {
+    logsRef.current = []
+    setLogs([])
+  }
+  async function copyLogs() {
+    try {
+      await window.scanApi.copyText(logToText(logsRef.current))
+      setStatus(`로그 ${logsRef.current.length}줄을 클립보드로 복사했습니다.`, 'ok')
+    } catch (e) {
+      setStatus('로그 복사에 실패했습니다: ' + (e as Error).message, 'error')
+    }
+  }
+  async function saveLogs() {
+    try {
+      const stamp = new Date().toISOString().slice(0, 19).replace(/[-:T]/g, '')
+      const p = await window.scanApi.saveText(`로그_${stamp}.txt`, logToText(logsRef.current))
+      if (p) setStatus(`로그를 저장했습니다: ${p}`, 'ok')
+    } catch (e) {
+      setStatus('로그 저장에 실패했습니다: ' + (e as Error).message, 'error')
+    }
+  }
+
+  /* ------------------------------------------------------------ 파일 추가 */
+
+  async function addBlobs(entries: { name: string; blob: Blob }[], source: Item['source'] = 'file') {
+    const added: Item[] = []
+    for (const { name, blob } of entries) {
+      if (!IMAGE_NAME.test(name) && !(blob.type || '').startsWith('image/')) continue
+      const item: Item = {
+        id: nextId.current++, name, blob, url: URL.createObjectURL(blob),
+        width: 0, height: 0, rotation: 0, source, note: '', noteClass: '',
+      }
+      try {
+        const bmp = await createImageBitmap(blob)
+        item.width = bmp.width
+        item.height = bmp.height
+        bmp.close()
+      } catch {
+        URL.revokeObjectURL(item.url)
+        setStatus(`"${name}" 파일을 이미지로 읽을 수 없어 건너뛰었습니다.`, 'error')
+        continue
+      }
+      added.push(item)
+      setItems((prev) => [...prev, item])
+    }
+    if (added.length) setStatus(`${added.length}장을 추가했습니다. (총 ${itemsRef.current.length}장)`)
+  }
+
+  async function addFiles(fileList: FileList | File[]) {
+    await addBlobs(Array.from(fileList).map((f) => ({ name: f.name, blob: f as Blob })))
+  }
+
+  async function runScan(settings: ScanSettings) {
+    if (scanning || busyRef.current) return
+    setScanning(true)
+    setStatus('스캔 중입니다… 스캐너가 동작을 마칠 때까지 기다려 주세요.')
+    const started = Date.now()
+    appendLog(
+      'info',
+      `===== 스캔 시작 (${new Date().toLocaleString()}) ===== 장치=${settings.deviceId}, ${settings.dpi}DPI, 밝기=${settings.brightness}`
+    )
+    try {
+      const bytes = await window.scanApi.scanImage(settings)
+      scanCount.current += 1
+      const name = `스캔 ${scanCount.current}`
+      const before = itemsRef.current.length
+      await addBlobs([{ name, blob: new Blob([bytes as BlobPart], { type: 'image/png' }) }], 'scan')
+      if (itemsRef.current.length > before) {
+        if (settings.sound) void playDone()
+        const it = itemsRef.current[itemsRef.current.length - 1]
+        appendLog('ok', `[스캔 완료] ${name} ${it.width}×${it.height}px, ${formatSize(bytes.length)}, ${((Date.now() - started) / 1000).toFixed(1)}초`)
+      } else {
+        appendLog('error', `[스캔 실패] 스캔 데이터(${formatSize(bytes.length)})를 이미지로 읽을 수 없습니다.`)
+        setLogOpen(true)
+      }
+    } catch (e) {
+      // Electron 이 붙이는 "Error invoking remote method ..." 접두어를 떼고, 상세 내용은 로그에 전부 남긴다
+      const full = (e as Error).message.replace(/^Error invoking remote method '[^']*': (Error: )?/, '')
+      if (/^스캔을 취소했습니다/.test(full)) {
+        appendLog('warn', '[스캔 취소] 사용자가 스캔을 취소했습니다')
+        setStatus('스캔을 취소했습니다.')
+        return
+      }
+      const parts = full.split('\n')
+      appendLog('error', '[스캔 실패] ' + parts[0])
+      for (const line of parts.slice(1)) if (line.trim()) appendLog('detail', line)
+      appendLog('detail', `경과 시간 ${((Date.now() - started) / 1000).toFixed(1)}초`)
+      setLogOpen(true)
+      setStatus('스캔에 실패했습니다. 자세한 내용은 로그를 확인하세요.', 'error')
+    } finally {
+      setScanning(false)
+    }
+  }
+
+  function cancelScan() {
+    void window.scanApi.cancelScan()
+  }
+
+  /** 90도씩 돌린다. 원본은 그대로 두고 각도만 기록하며, 합성할 때 적용한다 */
+  function rotateItem(id: number, dir: 'left' | 'right') {
+    if (busyRef.current) return
+    const delta = dir === 'right' ? 90 : 270
+    setItems((prev) =>
+      prev.map((it) => (it.id === id ? { ...it, rotation: (it.rotation + delta) % 360, note: '', noteClass: '' } : it))
+    )
+  }
+
+  /** 스캔한 이미지 한 장을 파일로 저장한다 (화면에서 돌린 방향 그대로) */
+  async function saveItem(id: number) {
+    const item = itemsRef.current.find((it) => it.id === id)
+    if (!item) return
+    try {
+      const filePath = await window.scanApi.chooseSavePath(`${item.name}.png`)
+      if (!filePath) return
+      setStatus('저장하는 중…')
+      const blob = await encodeItem(item, /\.jpe?g$/i.test(filePath) ? 'image/jpeg' : 'image/png')
+      await window.scanApi.writeFile(filePath, new Uint8Array(await blob.arrayBuffer()))
+      setStatus(`저장했습니다: ${filePath}`, 'ok')
+    } catch (e) {
+      setStatus('저장에 실패했습니다: ' + (e as Error).message, 'error')
+    }
+  }
+
+  /* -------------------------------------------------------- 파일 추가 */
+
+  async function addFromDialog() {
+    try {
+      const files = await window.scanApi.openImages()
+      await addBlobs(
+        files.map((f) => ({ name: f.name, blob: new Blob([f.data as BlobPart], { type: guessMime(f.name) }) }))
+      )
+    } catch (e) {
+      setStatus('파일을 열지 못했습니다: ' + (e as Error).message, 'error')
+    }
+  }
+
+  /** 완전 초기화: 이미지 목록, 합쳐진 이미지, 진행/로그/상태를 모두 비운다 (스캐너 설정은 유지) */
+  function resetAll() {
+    if (busyRef.current || scanning) return
+    itemsRef.current.forEach((it) => URL.revokeObjectURL(it.url))
+    scanCount.current = 0
+    setItems(() => [])
+    resultRef.current?.clear()
+    clearLogs()
+    setLogOpen(false)
+    setProgress(null)
+    setStatus('')
+  }
+
+  function clearItems() {
+    itemsRef.current.forEach((it) => URL.revokeObjectURL(it.url))
+    scanCount.current = 0
+    setItems(() => [])
+    setStatus('')
+  }
+
+  /* ------------------------------------------------------------------ 합성 */
+
+  function finishRun() {
+    if (workerRef.current) {
+      workerRef.current.terminate()
+      workerRef.current = null
+    }
+    setBusy(false)
+    setProgress(null)
+  }
+
+  async function runStitch() {
+    if (busyRef.current || itemsRef.current.length < 1) return
+    setBusy(true)
+    resultRef.current?.clear()
+    setItems((prev) => prev.map((it) => ({ ...it, note: '', noteClass: '' })))
+    setStatus('')
+    setProgress({ value: 0, text: '이미지를 불러오는 중…' })
+    clearLogs()
+    appendLog('info', `===== 합성 시작 (${new Date().toLocaleString()}) =====`)
+    appendLog('info', `[환경] ${navigator.userAgent}`)
+
+    const snapshot = itemsRef.current.slice()
+    appendLog('info', `[입력] 이미지 ${snapshot.length}장: ` + snapshot.map((it, i) => `#${i + 1}=${it.name}`).join(', '))
+    const images = []
+    try {
+      for (let i = 0; i < snapshot.length; i++) {
+        setProgress({ value: 0.01, text: `이미지를 불러오는 중… (${i + 1}/${snapshot.length})` })
+        const img = await loadImageData(snapshot[i])
+        images.push({ ...img, name: snapshot[i].name })
+      }
+    } catch (e) {
+      finishRun()
+      appendLog('error', '[불러오기 실패] ' + (e as Error).message)
+      setLogOpen(true)
+      setStatus('이미지를 불러오지 못했습니다: ' + (e as Error).message, 'error')
+      return
+    }
+
+    const worker = new Worker('../src/worker.js')
+    workerRef.current = worker
+    worker.onmessage = (e) => {
+      const msg = e.data
+      if (msg.type === 'progress') setProgress({ value: msg.value, text: msg.message || '' })
+      else if (msg.type === 'log') appendLog(msg.level, msg.text)
+      else if (msg.type === 'done') onDone(msg, snapshot)
+      else if (msg.type === 'error') {
+        finishRun()
+        appendLog('error', '[오류] ' + msg.message)
+        setLogOpen(true)
+        setStatus('합성 중 오류가 발생했습니다: ' + msg.message, 'error')
+      }
+    }
+    worker.onerror = (e) => {
+      finishRun()
+      appendLog('error', '[작업 스레드 오류] ' + (e.message || '알 수 없는 오류'))
+      setLogOpen(true)
+      setStatus('작업 스레드 오류: ' + (e.message || '알 수 없는 오류'), 'error')
+    }
+    appendLog('info', `[옵션] 흰 여백 제외=${removeBgRef.current}, 일치도 기준=${minScoreRef.current}`)
+    worker.postMessage(
+      { images, options: { removeBackground: removeBgRef.current, minScore: minScoreRef.current } },
+      images.map((im) => im.data.buffer)
+    )
+  }
+
+  function onDone(msg: DoneMessage, snapshot: Item[]) {
+    if (msg.unmatched.length) setLogOpen(true) // 합치지 못한 이미지가 있으면 원인을 바로 볼 수 있게 펼친다
+    if (msg.width * msg.height > MAX_CANVAS_PIXELS) {
+      appendLog('error', `[표시 불가] 결과 ${msg.width}×${msg.height}px 가 한계(${MAX_CANVAS_PIXELS}px)를 넘음`)
+      setLogOpen(true)
+      finishRun()
+      setStatus(`결과 이미지(${msg.width}×${msg.height})가 너무 커서 표시/저장할 수 없습니다.`, 'error')
+      return
+    }
+    resultRef.current?.show(msg, `${msg.placements.length}장 사용`)
+    if (isSoundOn()) void playDone()
+
+    const used = new Set(msg.placements.map((p) => snapshot[p.index].id))
+    const unmatched = new Set(msg.unmatched.map((i) => snapshot[i].id))
+    setItems((prev) =>
+      prev.map((it) =>
+        used.has(it.id)
+          ? { ...it, note: '합성에 사용됨', noteClass: 'ok' }
+          : unmatched.has(it.id)
+            ? { ...it, note: '겹치는 부분을 찾지 못해 제외됨', noteClass: 'bad' }
+            : it
+      )
+    )
+
+    if (msg.unmatched.length) {
+      const names = msg.unmatched.map((i) => `"${snapshot[i].name}"`).join(', ')
+      setStatus(
+        `일부 이미지를 합치지 못했습니다: ${names} — 겹치는 부분이 너무 적거나 방향이 다를 수 있습니다.`,
+        'error'
+      )
+    } else if (snapshot.length === 1) {
+      setStatus('이미지가 1장뿐이라 합성 없이 그대로 표시했습니다.')
+    }
+    finishRun()
+  }
+
+  function cancelRun() {
+    if (!busyRef.current) return
+    finishRun()
+    appendLog('warn', '[취소] 사용자가 작업을 취소했습니다')
+    setStatus('작업을 취소했습니다.')
+  }
+
+  /* ----------------------------------------------------------- 끌어놓기 */
+
+  const addFilesRef = useRef(addFiles)
+  addFilesRef.current = addFiles
+  useEffect(() => {
+    const over = (e: Event) => {
+      e.preventDefault()
+      if (!busyRef.current) setDragOver(true)
+    }
+    const leave = (e: DragEvent) => {
+      e.preventDefault()
+      if (e.target === document.documentElement || !e.relatedTarget) setDragOver(false)
+    }
+    const drop = (e: DragEvent) => {
+      e.preventDefault()
+      setDragOver(false)
+      if (busyRef.current || !e.dataTransfer) return
+      void addFilesRef.current(e.dataTransfer.files)
+    }
+    document.addEventListener('dragenter', over)
+    document.addEventListener('dragover', over)
+    document.addEventListener('dragleave', leave)
+    document.addEventListener('drop', drop)
+    return () => {
+      document.removeEventListener('dragenter', over)
+      document.removeEventListener('dragover', over)
+      document.removeEventListener('dragleave', leave)
+      document.removeEventListener('drop', drop)
+    }
+  }, [])
+
+  // 메모리 사용량 실시간 표시 (2초마다)
+  useEffect(() => {
+    let alive = true
+    const tick = () =>
+      window.scanApi.getMemory().then((v) => alive && setMemory(v)).catch(() => {})
+    void tick()
+    const t = setInterval(tick, 2000)
+    return () => {
+      alive = false
+      clearInterval(t)
+    }
+  }, [])
+
+  // 자동화 테스트용 진입점
+  useEffect(() => {
+    window.scanApp = {
+      addFiles,
+      runStitch,
+      applyCrop: () => resultRef.current?.applyCrop(),
+      resetCrop: () => resultRef.current?.resetCrop(),
+      setCrop: (r: { x: number; y: number; w: number; h: number } | null) => resultRef.current?.setCrop(r),
+      getState: () => ({
+        items: itemsRef.current.length,
+        busy: busyRef.current,
+        ...resultRef.current?.getState(),
+      }),
+    }
+  })
+
+  return (
+    <TooltipProvider delayDuration={300}>
+      <div className="flex h-full flex-col">
+        <header className="shrink-0 border-b px-5 pt-3.5 pb-2.5">
+          <div>
+            <h1 className="m-0 text-xl font-semibold">스캔 이미지 합치기</h1>
+            <p className="mt-1 mb-0 text-muted-foreground">
+              구역을 나눠 여러 번 스캔(또는 파일 추가)한 뒤 [이미지 합치기]를 누르면 겹치는 부분을 찾아 하나로 합쳐 줍니다.
+            </p>
+          </div>
+        </header>
+
+        <main className="grid min-h-0 flex-1 grid-rows-[minmax(0,1fr)] p-3.5" style={{ gridTemplateColumns: splitColumns(leftPct) }}>
+          <section id="input-panel" className="flex min-h-0 min-w-0 flex-col rounded-xl border bg-card p-3">
+            <div className="mb-2.5 flex items-center gap-2">
+              <ScanButton
+                disabled={busy}
+                scanning={scanning}
+                onScan={runScan}
+                onCancel={cancelScan}
+                onNotice={setStatus}
+              />
+              <Button id="btn-add" variant="outline" size="sm" disabled={busy} onClick={addFromDialog}>
+                <Upload />
+                업로드
+              </Button>
+              <IconButton
+                id="btn-clear"
+                label="모두 지우기"
+                variant="outline"
+                disabled={busy || scanning || items.length === 0}
+                onClick={clearItems}
+              >
+                <Trash2 />
+              </IconButton>
+              <Button
+                id="btn-reset"
+                variant="outline"
+                size="sm"
+                title="이미지 목록, 합쳐진 이미지, 로그를 모두 비웁니다 (스캐너 설정은 유지)"
+                disabled={busy || scanning}
+                onClick={resetAll}
+              >
+                <RotateCcw />
+                초기화
+              </Button>
+            </div>
+
+            <div
+              id="dropzone"
+              className={cn(
+                'relative min-h-0 flex-1 overflow-auto rounded-xl border-2 border-dashed p-2 transition-colors',
+                dragOver && 'border-primary bg-primary/10'
+              )}
+            >
+              {items.length === 0 && (
+                <div
+                  id="drop-hint"
+                  className="flex h-full min-h-36 flex-col items-center justify-center gap-1.5 p-3 text-center text-muted-foreground"
+                >
+                  <strong className="font-semibold text-foreground">
+                    [스캔]을 누르거나 이미지 파일을 끌어다 놓으세요
+                  </strong>
+                  <span>구역을 나눠 2장 이상 추가하면 됩니다. 순서는 상관없습니다. (PNG, JPG, BMP, TIFF, WEBP)</span>
+                </div>
+              )}
+              <FileList
+                items={items}
+                busy={busy}
+                onRotate={rotateItem}
+                onSave={saveItem}
+                onRemove={(id) => {
+                  const target = itemsRef.current.find((it) => it.id === id)
+                  if (target) URL.revokeObjectURL(target.url)
+                  setItems((prev) => prev.filter((it) => it.id !== id))
+                }}
+              />
+            </div>
+
+            <Separator className="mt-3" />
+
+            <div className="my-3 flex items-center gap-2">
+              <Checkbox
+                id="opt-bg"
+                checked={removeBg}
+                onCheckedChange={(c) => setRemoveBg(c === true)}
+              />
+              <Label htmlFor="opt-bg" className="cursor-pointer text-[inherit] font-normal">
+                스캐너의 흰 여백 제외하고 합성
+              </Label>
+            </div>
+
+            <div id="opt-score-wrap" className="mb-3">
+              <div className="flex items-center gap-2">
+                <Label htmlFor="opt-score" className="text-[inherit] font-normal">
+                  일치도 기준
+                </Label>
+                <input
+                  id="opt-score"
+                  type="range"
+                  min={MIN_SCORE_RANGE.min}
+                  max={MIN_SCORE_RANGE.max}
+                  step={MIN_SCORE_RANGE.step}
+                  value={minScore}
+                  disabled={busy}
+                  className="min-w-0 flex-1 accent-primary"
+                  onChange={(e) => setMinScore(Number(e.target.value))}
+                  onDoubleClick={() => setMinScore(DEFAULT_MIN_SCORE)}
+                />
+                <span id="opt-score-value" className="w-10 text-right font-semibold tabular-nums">
+                  {minScore.toFixed(2)}
+                </span>
+              </div>
+              <p className="mt-1 mb-0 text-xs text-muted-foreground">
+                낮출수록 겹침이 적거나 흐린 이미지도 합치지만 엉뚱한 곳에 붙을 위험이 커집니다. 높이면 확실한 것만 합칩니다.
+                (더블클릭: 기본값 {DEFAULT_MIN_SCORE.toFixed(2)})
+              </p>
+            </div>
+
+            <div className="flex gap-2">
+              <Button
+                id="btn-stitch"
+                className="flex-1 font-semibold"
+                size="lg"
+                disabled={busy || scanning || items.length < 1}
+                onClick={runStitch}
+              >
+                <Layers />
+                {items.length === 1 ? '이미지 처리하기' : '이미지 합치기'}
+              </Button>
+              <Button id="btn-cancel" variant="outline" size="lg" hidden={!busy} onClick={cancelRun}>
+                취소
+              </Button>
+            </div>
+
+            {progress && (
+              <div id="progress-wrap" className="mt-3">
+                <Progress id="progress-bar" value={Math.round(progress.value * 100)} />
+                <div id="progress-text" className="mt-1.5 text-xs text-muted-foreground">
+                  {progress.text}
+                </div>
+              </div>
+            )}
+          </section>
+
+          <SplitHandle value={leftPct} onChange={setLeftPct} />
+
+          <div id="output-panel" className="flex min-h-0 min-w-0 flex-col gap-3.5">
+            <ResultPanel ref={resultRef} busy={busy} onStatus={setStatus} />
+            <LogConsole
+              lines={logs}
+              open={logOpen}
+              onToggle={() => setLogOpen((v) => !v)}
+              onClear={clearLogs}
+              onCopy={copyLogs}
+              onSave={saveLogs}
+            />
+          </div>
+        </main>
+
+        <footer className="flex h-8 shrink-0 items-center border-t bg-card px-4 text-xs">
+          <span
+            id="status"
+            role="status"
+            title={status.text}
+            className={cn(
+              'min-w-0 truncate',
+              status.kind === 'ok' && 'text-emerald-400',
+              status.kind === 'error' ? 'text-destructive' : !status.kind && 'text-muted-foreground'
+            )}
+          >
+            {status.text}
+          </span>
+          <span className="flex-1" />
+          <span id="memory" className="shrink-0 pl-4 tabular-nums text-muted-foreground" title="이 앱이 사용 중인 메모리(모든 프로세스 합계)">
+            메모리 {memory === null ? '—' : formatSize(memory)}
+          </span>
+        </footer>
+      </div>
+    </TooltipProvider>
+  )
+}
