@@ -2,17 +2,13 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { Dialog } from 'radix-ui'
 import { Loader2, RefreshCw, ScanLine, Settings } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { Checkbox } from '@/components/ui/checkbox'
 import { Label } from '@/components/ui/label'
 import { IconButton } from '@/components/icon-button'
-import { playDone } from '@/lib/sound'
 
 export interface ScanSettings {
   deviceId: string
   dpi: number
   brightness: number
-  /** 스캔이나 합치기가 끝나면 효과음 재생 */
-  sound: boolean
 }
 
 interface Props {
@@ -27,7 +23,7 @@ interface Props {
 
 const DPI_OPTIONS = [100, 150, 200, 300, 600, 1200]
 const KEY = 'scan-stitch.scan'
-const DEFAULT_SETTINGS: ScanSettings = { deviceId: '', dpi: 300, brightness: 0, sound: true }
+const DEFAULT_SETTINGS: ScanSettings = { deviceId: '', dpi: 300, brightness: 0 }
 
 function loadSaved(): ScanSettings {
   try {
@@ -36,15 +32,11 @@ function loadSaved(): ScanSettings {
       deviceId: typeof v.deviceId === 'string' ? v.deviceId : '',
       dpi: DPI_OPTIONS.includes(v.dpi) ? v.dpi : DEFAULT_SETTINGS.dpi,
       brightness: Number.isFinite(v.brightness) ? Math.max(-100, Math.min(100, v.brightness)) : 0,
-      sound: typeof v.sound === 'boolean' ? v.sound : DEFAULT_SETTINGS.sound,
     }
   } catch {
     return DEFAULT_SETTINGS
   }
 }
-
-/** 완료 효과음이 켜져 있는지 (합치기 완료 때도 같은 설정을 쓴다) */
-export const isSoundOn = () => loadSaved().sound
 
 const selectClass = 'h-8 min-w-0 flex-1 rounded-md border bg-background px-2 text-sm disabled:opacity-50'
 
@@ -159,7 +151,7 @@ export function ScanButton({ disabled, scanning, onScan, onCancel, onNotice }: P
           >
             <Dialog.Title className="m-0 text-base font-semibold">스캐너 설정</Dialog.Title>
             <Dialog.Description className="mt-1 mb-4 text-xs text-muted-foreground">
-              스캔할 때 사용할 스캐너와 해상도, 밝기, 완료 효과음을 정합니다.
+              스캔할 때 사용할 스캐너와 해상도, 밝기를 정합니다.
             </Dialog.Description>
 
             <div className="flex flex-col gap-3">
@@ -219,19 +211,6 @@ export function ScanButton({ disabled, scanning, onScan, onCancel, onNotice }: P
                 <span className="w-10 text-right tabular-nums">
                   {draft.brightness > 0 ? '+' : ''}{draft.brightness}
                 </span>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <Label htmlFor="scan-sound" className="w-14 shrink-0 text-[inherit] font-normal">효과음</Label>
-                <Checkbox
-                  id="scan-sound"
-                  checked={draft.sound}
-                  onCheckedChange={(v) => {
-                    setDraft({ ...draft, sound: v === true })
-                    if (v === true) void playDone() // 켤 때 미리 들려준다
-                  }}
-                />
-                <Label htmlFor="scan-sound" className="text-[inherit] font-normal">스캔·합치기가 완료되면 소리로 알림</Label>
               </div>
             </div>
 

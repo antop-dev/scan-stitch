@@ -20,7 +20,8 @@ export interface ResultHandle {
   clear(): void
   applyCrop(): void
   resetCrop(): void
-  deskew(): void
+  /** onAutoFinish 를 주면 합치기에 이어지는 자동 보정: 끝나면(성공/실패/보정 불필요, 취소 제외) 불러 준다 */
+  deskew(onAutoFinish?: () => void): void
   /** 진행 중인 수평 보정을 중단한다 (결과 이미지는 그대로) */
   cancelDeskew(): void
   setCrop(r: CropRect | null): void
@@ -361,15 +362,17 @@ export function ResultPanel({ busy, onStatus, onDone, onLog, onDeskewing, ref }:
     deskewWorkerRef.current = null
   }
 
-  /** 결과 이미지의 글줄 기울기를 찾아 수평이 되도록 돌린다 (수평보정 버튼) */
-  const deskew = () => {
+  /** 결과 이미지의 글줄 기울기를 찾아 수평이 되도록 돌린다 (수평보정 버튼, 합친 후 자동 수평보정) */
+  const deskew = (onAutoFinish?: () => void) => {
     const canvas = canvasRef.current!
-    if (!hasResultRef.current || busyRef.current) return
+    // 자동 보정은 합치기가 막 끝나 busy 가 아직 화면에 반영되지 않은 시점에 불린다
+    if (!hasResultRef.current || (busyRef.current && !onAutoFinish)) return
     const finish = (text: string, kind?: StatusKind) => {
       cancelDeskew()
       onDeskewing(false)
       if (kind === 'ok') onDoneRef.current(text)
       else onStatusRef.current(text, kind)
+      onAutoFinish?.()
     }
     const fail = (message: string) => {
       onLog('error', `[수평 보정] 실패: ${message}`)
@@ -405,7 +408,7 @@ export function ResultPanel({ busy, onStatus, onDone, onLog, onDeskewing, ref }:
           )
           if (!image) {
             if (skew.found) finish('글자가 이미 수평이라 보정하지 않았습니다.', 'ok')
-            else finish('기울기를 판단할 만한 글자를 찾지 못해 보정하지 않았습니다.', 'error')
+            else finish('기울기를 판단할 만한 글자를 찾지 못해 보정하지 않았습니다.', onAutoFinish ? undefined : 'error')
             return
           }
           try {
@@ -725,7 +728,7 @@ export function ResultPanel({ busy, onStatus, onDone, onLog, onDeskewing, ref }:
           size="sm"
           title="결과 이미지의 글자를 기준으로 기울기를 찾아 수평으로 맞춥니다"
           disabled={busy || !hasResult}
-          onClick={deskew}
+          onClick={() => deskew()}
         >
           <Baseline />
           수평보정

@@ -28,6 +28,7 @@ app.whenReady().then(async () => {
         preload: path.join(root, 'preload.js'),
         contextIsolation: true,
         sandbox: true,
+        partition: 'selftest', // 메모리에만 저장해 이전 실행의 설정이 남지 않게 한다
         offscreen: true, // 숨긴 창에서도 화면이 계속 갱신되도록
       },
     });
@@ -340,6 +341,57 @@ app.whenReady().then(async () => {
     if (!scanStart.includes('동작하는 중') || !scanMid.includes('55%')) throw new Error(`스캔 진행률 표시가 다릅니다: "${scanStart}" "${scanMid}"`);
     if ((await ev('window.scanApp.getState()')).items !== itemsBefore + 1) throw new Error('스캔한 이미지가 추가되지 않았습니다.');
     console.log('스캔 진행률: 통과');
+
+    // ---- 설정 창: 체크가 저장되고, 자동 수평보정을 켜면 합친 뒤 이어서 보정한다 ----
+    const saved2 = () => ev('localStorage.getItem("scan-stitch.settings")');
+    if ((await saved2()) !== '{"scanSound":true,"stitchSound":true,"autoDeskew":false,"removeBg":true}') throw new Error('설정 기본값이 다릅니다: ' + (await saved2()));
+    await ev('document.getElementById("btn-settings").click(); 0');
+    await sleep(300);
+    for (const id of ['set-scan-sound', 'set-stitch-sound', 'set-auto-deskew']) {
+      await ev(`document.getElementById("${id}").click(); 0`);
+      await sleep(100);
+    }
+    if ((await saved2()) !== '{"scanSound":false,"stitchSound":false,"autoDeskew":true,"removeBg":true}') throw new Error('설정이 저장되지 않습니다: ' + (await saved2()));
+    await sleep(300);
+    fs.writeFileSync(path.join(outDir, 'settings.png'), (await win.webContents.capturePage()).toPNG());
+    await ev('document.getElementById("btn-settings-close").click(); 0');
+    await sleep(300);
+    if (await ev('!!document.getElementById("settings-dialog")')) throw new Error('설정 창이 닫히지 않습니다.');
+    // 화면에 그려지지 않을 만큼 짧게 끝날 수도 있으므로 작업 표시가 뜬 적이 있는지 관찰한다
+    await ev(`window.__overlaySeen = false;
+      new MutationObserver(() => { if (document.getElementById('busy-overlay')) window.__overlaySeen = true; })
+        .observe(document.body, { childList: true, subtree: true });
+      window.scanApp.runStitch(); 0`);
+    const tAuto = Date.now();
+    do {
+      await sleep(200);
+      st = await ev('window.scanApp.getState()');
+      if (Date.now() - tAuto > 300000) throw new Error('자동 수평보정 시간 초과');
+    } while (st.busy);
+    await sleep(300);
+    const autoLog = await ev('document.getElementById("status").textContent');
+    if (!st.hasResult || !(await ev('window.__overlaySeen')) || (await overlay()) !== 'false:false') throw new Error('자동 수평보정이 실행되지 않았습니다.');
+    if (!/합쳤습니다|처리를 완료/.test(await toasts()) && !/합치지 못했습니다/.test(autoLog)) throw new Error('자동 수평보정 뒤 완료 알림이 없습니다: ' + (await toasts()));
+    console.log('설정/자동 수평보정:', autoLog, '|', await toasts());
+
+    // ---- 흰 여백 옵션과 설정은 앱을 다시 켜도(화면을 다시 불러와도) 유지된다 ----
+    const openSettings = async () => {
+      await ev('document.getElementById("btn-settings").click(); 0');
+      await sleep(300);
+    };
+    if (await ev('!!document.getElementById("opt-bg")')) throw new Error('왼쪽 패널에 흰 여백 옵션이 남아 있습니다.');
+    await openSettings();
+    await ev('document.getElementById("set-remove-bg").click(); 0');
+    await sleep(200);
+    await win.loadFile(path.join(root, 'renderer', 'index.html'));
+    for (let i = 0; !(await ev('!!document.getElementById("btn-settings")')); i++) {
+      if (i > 100) throw new Error('다시 불러온 화면이 준비되지 않았습니다.');
+      await sleep(100);
+    }
+    await openSettings();
+    const bgState = await ev('document.getElementById("set-remove-bg").dataset.state');
+    if (bgState !== 'unchecked' || !(await saved2()).includes('"autoDeskew":true,"removeBg":false')) throw new Error('다시 불러온 뒤 설정이 유지되지 않습니다: ' + bgState + ' ' + (await saved2()));
+    console.log('설정 유지: 통과');
 
     console.log('저장 위치:', outDir);
     if (errors.length) console.log('콘솔 오류:', errors);

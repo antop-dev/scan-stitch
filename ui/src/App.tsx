@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Layers, RotateCcw, Trash2, Upload } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { Checkbox } from '@/components/ui/checkbox'
 import { Label } from '@/components/ui/label'
 import { Progress } from '@/components/ui/progress'
 import { Separator } from '@/components/ui/separator'
@@ -12,9 +11,11 @@ import { FileList } from '@/components/file-list'
 import { LogConsole, logToText } from '@/components/log-console'
 import { IconButton } from '@/components/icon-button'
 import { SplitHandle, splitColumns, DEFAULT_LEFT_PCT } from '@/components/split-handle'
-import { ScanButton, isSoundOn, type ScanSettings } from '@/components/scan-button'
+import { SettingsButton } from '@/components/settings-button'
+import { ScanButton, type ScanSettings } from '@/components/scan-button'
 import { ResultPanel, type ResultHandle } from '@/components/result-panel'
 import { IMAGE_NAME, MAX_CANVAS_PIXELS, encodeItem, formatSize, guessMime, loadImageData } from '@/lib/images'
+import { loadSettings, saveSettings, type AppSettings } from '@/lib/settings'
 import { playDone } from '@/lib/sound'
 import { cn } from '@/lib/utils'
 import type { Item, LogLevel, LogLine, StatusKind } from '@/types'
@@ -50,8 +51,8 @@ interface DoneMessage {
 export default function App() {
   const [items, setItemsState] = useState<Item[]>([])
   const [busy, setBusyState] = useState(false)
-  const [removeBg, setRemoveBg] = useState(true)
   const [minScore, setMinScoreState] = useState(loadMinScore)
+  const [appSettings, setAppSettingsState] = useState(loadSettings)
   const [progress, setProgress] = useState<{ value: number; text: string } | null>(null)
   const [status, setStatusState] = useState<{ text: string; kind?: StatusKind }>({ text: '' })
   const [deskewing, setDeskewing] = useState(false)
@@ -71,8 +72,6 @@ export default function App() {
 
   const itemsRef = useRef<Item[]>([])
   const busyRef = useRef(false)
-  const removeBgRef = useRef(true)
-  removeBgRef.current = removeBg
   const minScoreRef = useRef(minScore)
   minScoreRef.current = minScore
   const setMinScore = (v: number) => {
@@ -83,6 +82,13 @@ export default function App() {
     } catch {
       /* 저장 실패는 무시 */
     }
+  }
+  /** 스캔/합치기가 끝나는 시점의 설정을 읽기 위한 ref (작업 도중에 바꿔도 반영된다) */
+  const appSettingsRef = useRef(appSettings)
+  appSettingsRef.current = appSettings
+  const setAppSettings = (s: AppSettings) => {
+    setAppSettingsState(s)
+    saveSettings(s)
   }
   const nextId = useRef(1)
   const workerRef = useRef<Worker | null>(null)
@@ -199,7 +205,7 @@ export default function App() {
       const before = itemsRef.current.length
       await addBlobs([{ name, blob: new Blob([bytes as BlobPart], { type: 'image/png' }) }], 'scan')
       if (itemsRef.current.length > before) {
-        if (settings.sound) void playDone()
+        if (appSettingsRef.current.scanSound) void playDone()
         toast(`스캔을 완료했습니다: ${name}`)
         const it = itemsRef.current[itemsRef.current.length - 1]
         appendLog('ok', `[스캔 완료] ${name} ${it.width}×${it.height}px, ${formatSize(bytes.length)}, ${((Date.now() - started) / 1000).toFixed(1)}초`)
@@ -349,9 +355,9 @@ export default function App() {
       setLogOpen(true)
       setStatus('작업 스레드 오류: ' + (e.message || '알 수 없는 오류'), 'error')
     }
-    appendLog('info', `[옵션] 흰 여백 제외=${removeBgRef.current}, 일치도 기준=${minScoreRef.current}`)
+    appendLog('info', `[옵션] 흰 여백 제외=${appSettingsRef.current.removeBg}, 일치도 기준=${minScoreRef.current}`)
     worker.postMessage(
-      { images, options: { removeBackground: removeBgRef.current, minScore: minScoreRef.current } },
+      { images, options: { removeBackground: appSettingsRef.current.removeBg, minScore: minScoreRef.current } },
       images.map((im) => im.data.buffer)
     )
   }
@@ -366,7 +372,6 @@ export default function App() {
       return
     }
     resultRef.current?.show(msg, `${msg.placements.length}장 사용`)
-    if (isSoundOn()) void playDone()
 
     const used = new Set(msg.placements.map((p) => snapshot[p.index].id))
     const unmatched = new Set(msg.unmatched.map((i) => snapshot[i].id))
@@ -380,6 +385,16 @@ export default function App() {
       )
     )
 
+    finishRun()
+    // 자동 수평보정을 켰으면 보정까지 끝난 뒤에 완료를 알린다
+    const autoDeskew = appSettingsRef.current.autoDeskew
+    if (autoDeskew) resultRef.current?.deskew(() => announceDone(msg, snapshot, true))
+    else announceDone(msg, snapshot, false)
+  }
+
+  /** 합치기 완료를 소리, 토스트, 상태 표시줄로 알린다 */
+  function announceDone(msg: DoneMessage, snapshot: Item[], deskewed: boolean) {
+    if (appSettingsRef.current.stitchSound) void playDone()
     if (msg.unmatched.length) {
       const names = msg.unmatched.map((i) => `"${snapshot[i].name}"`).join(', ')
       setStatus(
@@ -387,12 +402,13 @@ export default function App() {
         'error'
       )
     } else if (snapshot.length === 1) {
-      setStatus('이미지가 1장뿐이라 합성 없이 그대로 표시했습니다.')
+      // 자동 수평보정을 했으면 상태 표시줄에는 보정 결과를 남겨 둔다
+      if (!deskewed) setStatus('이미지가 1장뿐이라 합성 없이 그대로 표시했습니다.')
       toast('이미지 처리를 완료했습니다.')
     } else {
-      toast(`이미지 ${msg.placements.length}장을 합쳤습니다. (${msg.width} × ${msg.height}px)`)
+      const { width, height } = resultRef.current?.getState() ?? msg // 수평보정을 하면 크기가 달라진다
+      toast(`이미지 ${msg.placements.length}장을 합쳤습니다. (${width} × ${height}px)`)
     }
-    finishRun()
   }
 
   function cancelRun() {
@@ -468,13 +484,14 @@ export default function App() {
     <TooltipProvider delayDuration={300}>
       {/* 수평 보정 중에는 뒤쪽 화면을 키보드로도 조작할 수 없게 한다 */}
       <div className="flex h-full flex-col" inert={deskewing}>
-        <header className="shrink-0 border-b px-5 pt-3.5 pb-2.5">
-          <div>
+        <header className="flex shrink-0 items-start gap-4 border-b px-5 pt-3.5 pb-2.5">
+          <div className="min-w-0 flex-1">
             <h1 className="m-0 text-xl font-semibold">스캔 이미지 합치기</h1>
             <p className="mt-1 mb-0 text-muted-foreground">
               구역을 나눠 여러 번 스캔(또는 파일 추가)한 뒤 [이미지 합치기]를 누르면 겹치는 부분을 찾아 하나로 합쳐 줍니다.
             </p>
           </div>
+          <SettingsButton settings={appSettings} onChange={setAppSettings} />
         </header>
 
         <main className="grid min-h-0 flex-1 grid-rows-[minmax(0,1fr)] p-3.5" style={{ gridTemplateColumns: splitColumns(leftPct) }}>
@@ -546,18 +563,7 @@ export default function App() {
 
             <Separator className="mt-3" />
 
-            <div className="my-3 flex items-center gap-2">
-              <Checkbox
-                id="opt-bg"
-                checked={removeBg}
-                onCheckedChange={(c) => setRemoveBg(c === true)}
-              />
-              <Label htmlFor="opt-bg" className="cursor-pointer text-[inherit] font-normal">
-                스캐너의 흰 여백 제외하고 합성
-              </Label>
-            </div>
-
-            <div id="opt-score-wrap" className="mb-3">
+            <div id="opt-score-wrap" className="my-3">
               <div className="flex items-center gap-2">
                 <Label htmlFor="opt-score" className="text-[inherit] font-normal">
                   일치도 기준
