@@ -43,6 +43,7 @@
       "main.js",
       "preload.js",
       "scanner.js",
+      "reference-image.js",
       "assets/icon.ico",
       "renderer/**/*",
       "src/**/*"

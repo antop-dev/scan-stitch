@@ -3,6 +3,10 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('scanApi', {
   /** single 이 true 면 한 장만 고를 수 있다 */
   openImages: (single) => ipcRenderer.invoke('open-images', !!single),
+  /** 클립보드의 이미지. 없으면 null */
+  readClipboardImage: () => ipcRenderer.invoke('read-clipboard-image'),
+  /** http(s) 주소의 이미지를 내려받는다 */
+  fetchImage: (url) => ipcRenderer.invoke('fetch-image', url),
   listScanners: () => ipcRenderer.invoke('list-scanners'),
   scanImage: (opts) => ipcRenderer.invoke('scan-image', opts),
   /** 스캔 진행률(0~100)을 받는다. 구독을 끝내는 함수를 돌려준다 */

@@ -5,8 +5,11 @@
  */
 const { app, BrowserWindow, ipcMain } = require('electron');
 const fs = require('fs');
+const http = require('http');
 const os = require('os');
 const path = require('path');
+
+const { fetchImage } = require('../reference-image');
 
 const root = path.join(__dirname, '..');
 const outDir = process.argv[2] || path.join(os.tmpdir(), 'scan-stitcher-selftest');
@@ -314,6 +317,7 @@ app.whenReady().then(async () => {
     const dragged = Number(((await values()).match(/128→(\d+?)176→/) || [])[1]);
     if (!(dragged > 138 && dragged < 160)) throw new Error('곡선의 점을 끌 수 없습니다: ' + (await values()));
     win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Tab' });
+    await sleep(100); // Tab 이 아래 focus() 보다 늦게 처리되면 다음 점으로 넘어간다
     await ev('document.getElementById("curve-point-2").focus(); 0');
     win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Up' });
     win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Up' });
@@ -349,6 +353,63 @@ app.whenReady().then(async () => {
       if (i > 100) throw new Error('기준 이미지에 맞추지 못했습니다: ' + (await note()));
       await sleep(100);
     }
+    // 붙여넣기와 URL 로 넣어도 같은 결과가 나와야 한다 (사용자의 클립보드는 건드리지 않도록 가짜로 바꾼다)
+    const fromFile = await values();
+    const sameMatch = async (label, name) => {
+      for (let i = 0; !(await note()).startsWith(`"${name}"에 맞췄습니다`); i++) {
+        if (i > 100) throw new Error(`${label}: 기준 이미지에 맞추지 못했습니다: ` + (await note()));
+        await sleep(100);
+      }
+      if ((await values()) !== fromFile) throw new Error(`${label}: 파일로 맞춘 곡선과 다릅니다: ` + (await values()));
+    };
+    const noteHas = async (text) => {
+      for (let i = 0; !(await note()).includes(text); i++) {
+        if (i > 100) throw new Error(`안내 문구가 없습니다(${text}): ` + (await note()));
+        await sleep(100);
+      }
+    };
+    let clip = null;
+    ipcMain.handle('read-clipboard-image', () => clip);
+    await ev('document.getElementById("btn-color-match-paste").click(); 0');
+    await noteHas('클립보드에 이미지가 없습니다');
+    clip = { name: '클립보드.png', data: new Uint8Array(fs.readFileSync(refPath)) };
+    await ev('document.getElementById("btn-color-match-paste").click(); 0');
+    await sameMatch('붙여넣기', '클립보드.png');
+    await ev(`(() => {
+      const bin = atob(${JSON.stringify(fs.readFileSync(refPath).toString('base64'))});
+      const dt = new DataTransfer();
+      dt.items.add(new File([Uint8Array.from(bin, (c) => c.charCodeAt(0))], 'ctrl-v.png', { type: 'image/png' }));
+      document.body.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+    })()`);
+    await sameMatch('Ctrl+V', 'ctrl-v.png');
+    ipcMain.handle('fetch-image', (e, url) => fetchImage(url));
+    const server = http.createServer((req, res) => {
+      if (req.url === '/ref.png') res.end(fs.readFileSync(refPath));
+      else if (req.url === '/page') res.setHeader('content-type', 'text/html').end('<html></html>');
+      else res.writeHead(404).end();
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    await ev('document.getElementById("btn-color-match-url").click(); 0');
+    await sleep(200);
+    const useUrl = async (url) => {
+      await ev('document.getElementById("color-match-url").select(); 0');
+      await win.webContents.insertText(url);
+      await sleep(100);
+      await ev('document.getElementById("btn-color-match-url-ok").click(); 0');
+    };
+    await useUrl('abc');
+    await noteHas('올바른 URL이 아닙니다');
+    await useUrl('file:///C:/Windows/win.ini');
+    await noteHas('http 또는 https');
+    await useUrl(base + '/none.png');
+    await noteHas('HTTP 404');
+    await useUrl(base + '/page');
+    await noteHas('웹 페이지 주소');
+    await useUrl(base + '/ref.png');
+    await sameMatch('URL', 'ref.png');
+    server.close();
+    console.log('기준 이미지 붙여넣기/URL: 통과');
     await sleep(500);
     console.log('기준 이미지:', await note(), '|', await values());
     const diff = (await note()).match(/차이 ([\d.]+) → ([\d.]+)/);

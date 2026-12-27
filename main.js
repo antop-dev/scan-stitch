@@ -3,6 +3,7 @@ const fs = require('fs');
 const path = require('path');
 
 const scanner = require('./scanner');
+const referenceImage = require('./reference-image');
 
 const IMAGE_EXTENSIONS = ['png', 'jpg', 'jpeg', 'bmp', 'tif', 'tiff', 'webp'];
 
@@ -46,6 +47,9 @@ ipcMain.handle('open-images', async (event, single) => {
     }))
   );
 });
+
+ipcMain.handle('read-clipboard-image', () => referenceImage.readClipboardImage(IMAGE_EXTENSIONS));
+ipcMain.handle('fetch-image', (event, url) => referenceImage.fetchImage(url));
 
 ipcMain.handle('list-scanners', () => scanner.listScanners());
 ipcMain.handle('scan-image', (event, opts) =>

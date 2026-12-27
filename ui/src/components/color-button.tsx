@@ -1,6 +1,6 @@
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Popover } from 'radix-ui'
-import { ImageUp, Palette } from 'lucide-react'
+import { ClipboardPaste, ImageUp, Link, Palette } from 'lucide-react'
 import ColorAdjust, {
   type ColorChannel, type ColorCurves, type ColorLuts, type ColorMatch, type ColorPixels,
 } from '../../../src/color-adjust.js'
@@ -17,6 +17,11 @@ const YELLOW_STEP = 0.25
 export const COLOR_FILTER_ID = 'color-preview-filter'
 
 const toTable = (lut: Uint8ClampedArray) => Array.from(lut, (v) => (v / 255).toFixed(4)).join(' ')
+
+interface ReferenceFile {
+  name: string
+  data: Uint8Array | Blob
+}
 
 interface Props {
   /** 누런기가 의심될 때 아이콘을 노랗게 강조한다 */
@@ -39,6 +44,8 @@ export function ColorButton({ highlight, disabled, open, onOpenChange, getPixels
   const [curves, setCurves] = useState(ColorAdjust.identity)
   const [channel, setChannel] = useState<ColorChannel>('r')
   const [matching, setMatching] = useState(false)
+  const [urlOpen, setUrlOpen] = useState(false)
+  const [url, setUrl] = useState('')
   const [note, setNote] = useState<{ text: string; bad?: boolean } | null>(null)
   const luts = useMemo(() => ColorAdjust.buildLuts(curves), [curves])
   /** 비교하는 동안 창을 닫았으면 결과를 버린다 */
@@ -50,10 +57,11 @@ export function ColorButton({ highlight, disabled, open, onOpenChange, getPixels
     setNote(null)
   }
 
-  const matchReference = async () => {
+  /** getFile 로 얻은 기준 이미지에 곡선을 맞춘다. 고르기를 취소했으면 getFile 이 빈 값을 돌려준다 */
+  const matchReference = async (getFile: () => Promise<ReferenceFile | undefined>) => {
     setMatching(true)
     try {
-      const [file] = await window.scanApi.openImages(true)
+      const file = await getFile()
       if (!file || !openRef.current) return
       const bmp = await createImageBitmap(new Blob([file.data as BlobPart], { type: guessMime(file.name) })).catch(() => {
         throw new Error('이미지로 읽을 수 없는 파일입니다.')
@@ -71,11 +79,38 @@ export function ColorButton({ highlight, disabled, open, onOpenChange, getPixels
         setNote({ text: `"${file.name}"에 맞췄습니다. 평균 색 차이 ${match.before.toFixed(1)} → ${match.after.toFixed(1)}` })
       }
     } catch (e) {
-      setNote({ text: '기준 이미지를 쓸 수 없습니다: ' + (e as Error).message, bad: true })
+      const message = (e as Error).message.replace(/^Error invoking remote method '[^']*': (Error: )?/, '')
+      setNote({ text: '기준 이미지를 쓸 수 없습니다: ' + message, bad: true })
     } finally {
       setMatching(false)
     }
   }
+
+  const matchFile = () => matchReference(async () => (await window.scanApi.openImages(true))[0])
+  const matchClipboard = () =>
+    matchReference(async () => {
+      const file = await window.scanApi.readClipboardImage()
+      if (!file) throw new Error('클립보드에 이미지가 없습니다.')
+      return file
+    })
+  const matchUrl = () => matchReference(() => window.scanApi.fetchImage(url))
+
+  // 창이 열려 있는 동안에는 Ctrl+V 로도 붙여넣는다. 이미지가 없으면 그대로 두어 URL 칸에 글자를 붙여넣을 수 있다
+  const pasteRef = useRef<(file: File) => void>(() => {})
+  pasteRef.current = (file) => {
+    if (!matching) void matchReference(async () => ({ name: file.name, data: file }))
+  }
+  useEffect(() => {
+    if (!open) return
+    const onPaste = (e: ClipboardEvent) => {
+      const file = Array.from(e.clipboardData?.files ?? []).find((f) => f.type.startsWith('image/'))
+      if (!file) return
+      e.preventDefault()
+      pasteRef.current(file)
+    }
+    document.addEventListener('paste', onPaste)
+    return () => document.removeEventListener('paste', onPaste)
+  }, [open])
 
   return (
     <Popover.Root open={open} onOpenChange={onOpenChange}>
@@ -106,14 +141,48 @@ export function ColorButton({ highlight, disabled, open, onOpenChange, getPixels
           align="end"
           sideOffset={6}
           collisionPadding={8}
-          className="z-50 w-80 rounded-xl border bg-card p-4 shadow-xl outline-none"
+          className="z-50 w-88 rounded-xl border bg-card p-4 shadow-xl outline-none"
         >
-          <Button id="btn-color-match" variant="outline" size="sm" className="w-full" disabled={matching} onClick={matchReference}>
-            <ImageUp />
-            {matching ? '비교하는 중…' : '기준 이미지에 맞추기…'}
-          </Button>
-          <p id="color-note" className={cn('mt-1.5 mb-3 text-xs break-words', note?.bad ? 'text-amber-400' : 'text-muted-foreground')}>
-            {note?.text ?? '공식 이미지처럼 색이 맞는 그림을 고르면 비슷해지는 곡선을 찾아 줍니다.'}
+          <p id="color-match-label" className="mt-0 mb-1.5 text-sm font-medium">기준 이미지에 맞추기</p>
+          <div className="flex gap-1.5" role="group" aria-labelledby="color-match-label">
+            <Button id="btn-color-match" variant="outline" size="sm" className="flex-auto gap-1 has-[>svg]:px-1.5" disabled={matching} title="이미지 파일을 고릅니다" onClick={matchFile}>
+              <ImageUp />
+              파일 업로드
+            </Button>
+            <Button id="btn-color-match-paste" variant="outline" size="sm" className="flex-auto gap-1 has-[>svg]:px-1.5" disabled={matching} title="클립보드의 이미지를 붙여넣습니다 (Ctrl+V)" onClick={matchClipboard}>
+              <ClipboardPaste />
+              붙여넣기
+            </Button>
+            <Button id="btn-color-match-url" variant={urlOpen ? 'secondary' : 'outline'} size="sm" className="flex-auto gap-1 has-[>svg]:px-1.5" disabled={matching} aria-expanded={urlOpen} title="인터넷 이미지의 주소를 입력합니다" onClick={() => setUrlOpen(!urlOpen)}>
+              <Link />
+              URL 입력
+            </Button>
+          </div>
+          {urlOpen && (
+            <form
+              className="mt-1.5 flex gap-1.5"
+              onSubmit={(e) => {
+                e.preventDefault()
+                if (!matching && url.trim()) void matchUrl()
+              }}
+            >
+              <input
+                id="color-match-url"
+                type="text"
+                inputMode="url"
+                aria-label="기준 이미지 URL"
+                placeholder="https://…"
+                autoFocus
+                spellCheck={false}
+                value={url}
+                className="h-8 min-w-0 flex-1 rounded-md border bg-transparent px-2 text-sm outline-none focus-visible:border-ring"
+                onChange={(e) => setUrl(e.target.value)}
+              />
+              <Button id="btn-color-match-url-ok" type="submit" size="sm" disabled={matching || !url.trim()}>맞추기</Button>
+            </form>
+          )}
+          <p id="color-note" className={cn('mt-1.5 mb-3 text-xs break-words', note?.bad && !matching ? 'text-amber-400' : 'text-muted-foreground')}>
+            {matching ? '비교하는 중…' : (note?.text ?? '공식 이미지처럼 색이 맞는 그림을 넣으면 비슷해지는 곡선을 찾아 줍니다.')}
           </p>
           <div className="mb-2 flex items-center gap-1" role="group" aria-label="채널">
             {CHANNELS.map((c) => (

@@ -3,6 +3,10 @@
 interface ScanApi {
   /** single 이 true 면 한 장만 고를 수 있다 */
   openImages(single?: boolean): Promise<{ name: string; data: Uint8Array }[]>
+  /** 클립보드의 이미지. 없으면 null */
+  readClipboardImage(): Promise<{ name: string; data: Uint8Array } | null>
+  /** http(s) 주소의 이미지를 내려받는다 */
+  fetchImage(url: string): Promise<{ name: string; data: Uint8Array }>
   listScanners(): Promise<{ id: string; name: string }[]>
   scanImage(opts: { deviceId: string; dpi: number; brightness: number }): Promise<Uint8Array>
   /** 스캔 진행률(0~100, TWAIN 만). 구독을 끝내는 함수를 돌려준다 */
