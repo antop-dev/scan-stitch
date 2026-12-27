@@ -14,6 +14,7 @@ interface Props {
 const OPTIONS: { key: keyof AppSettings; id: string; label: string; sound?: boolean }[] = [
   { key: 'scanSound', id: 'set-scan-sound', label: '스캔 완료 시 소리 알림', sound: true },
   { key: 'stitchSound', id: 'set-stitch-sound', label: '이미지 합치기 완료 시 소리 알림', sound: true },
+  { key: 'autoDeskew', id: 'set-auto-deskew', label: '이미지 합친 후 자동 수평보정' },
   { key: 'removeBg', id: 'set-remove-bg', label: '스캐너의 흰 여백 제외하고 합성' },
 ]
 

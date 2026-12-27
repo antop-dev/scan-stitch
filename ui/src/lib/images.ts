@@ -55,6 +55,22 @@ export async function encodeItem(item: Item, type: 'image/png' | 'image/jpeg') {
   return blob
 }
 
+/** 색을 판단하는 데 쓸 축소본의 RGBA 픽셀. 큰 이미지를 모두 읽지 않아도 되고 망점 잡음도 줄어든다 */
+export function shrunkPixels(src: HTMLCanvasElement | ImageBitmap, maxDim: number) {
+  const k = Math.min(1, maxDim / Math.max(src.width, src.height))
+  const small = document.createElement('canvas')
+  small.width = Math.max(2, Math.round(src.width * k))
+  small.height = Math.max(2, Math.round(src.height * k))
+  const ctx = small.getContext('2d', { willReadFrequently: true })!
+  ctx.fillStyle = '#fff' // 투명한 부분은 흰 종이로 본다
+  ctx.fillRect(0, 0, small.width, small.height)
+  ctx.imageSmoothingQuality = 'high'
+  ctx.drawImage(src, 0, 0, small.width, small.height)
+  const { width, height, data } = ctx.getImageData(0, 0, small.width, small.height)
+  small.width = small.height = 0
+  return { width, height, data }
+}
+
 /** 바이큐빅(Catmull-Rom) 커널: 삼각 필터보다 윤곽이 또렷하고, 면적 평균보다 망점이 덜 남는다 */
 function cubic(d: number) {
   if (d < 1) return (1.5 * d - 2.5) * d * d + 1

@@ -9,11 +9,11 @@ import {
   type Ref,
 } from 'react'
 import { Baseline, ClipboardCopy, Crop, Maximize2, Minimize2, Save, Undo2 } from 'lucide-react'
-import ColorAdjust, { type ColorAmounts, type ColorLuts } from '../../../src/color-adjust.js'
+import ColorAdjust, { type ColorCurves, type ColorLuts, type ColorMatch } from '../../../src/color-adjust.js'
 import { Button } from '@/components/ui/button'
 import { COLOR_FILTER_ID, ColorButton } from '@/components/color-button'
 import { IconButton } from '@/components/icon-button'
-import { MAX_CANVAS_PIXELS, resampled } from '@/lib/images'
+import { MAX_CANVAS_PIXELS, resampled, shrunkPixels } from '@/lib/images'
 import { cn } from '@/lib/utils'
 import type { CropRect, LogLevel, StatusKind } from '@/types'
 
@@ -23,7 +23,10 @@ export interface ResultHandle {
   clear(): void
   applyCrop(): void
   resetCrop(): void
-  deskew(): void
+  /** onAutoFinish 를 주면 합치기에 이어지는 자동 보정: 끝나면(성공/실패/보정 불필요, 취소 제외) 불러 준다 */
+  deskew(onAutoFinish?: () => void): void
+  /** 결과가 뚜렷하게 누런지 판단해 로그에 남기고, 누러면 색보정 아이콘을 강조한다 */
+  checkCast(): boolean
   /** 진행 중인 수평 보정을 중단한다 (결과 이미지는 그대로) */
   cancelDeskew(): void
   setCrop(r: CropRect | null): void
@@ -84,12 +87,19 @@ interface Snapshot {
 /** 실행 취소/다시 실행용으로 보관하는 픽셀 수 한도 (약 512MB). 넘으면 오래된 것부터 버리되 최소 한 단계는 남긴다 */
 const MAX_HISTORY_PIXELS = MAX_CANVAS_PIXELS / 2
 const COLOR_ROWS = 512 // 색 보정을 한 번에 적용하는 행 수 (큰 이미지의 메모리 사용량 제한)
+const CAST_SAMPLE_DIM = 800 // 누런기를 판단할 때 쓰는 축소본의 긴 변(px)
 const MIN_CROP = 1
 const HIT_PX = 9 // 화면 기준 모서리·변 판정 범위
 const CURSORS: Record<Mode, string> = {
   new: 'crosshair', move: 'move', n: 'ns-resize', s: 'ns-resize', e: 'ew-resize', w: 'ew-resize',
   nw: 'nwse-resize', se: 'nwse-resize', ne: 'nesw-resize', sw: 'nesw-resize',
 }
+
+/** 로그용: R 32→40 80→85 … */
+const curveText = (curves: ColorCurves) =>
+  (['r', 'g', 'b'] as const)
+    .map((c) => `${c.toUpperCase()} ${curves[c].map((v, i) => `${ColorAdjust.POINTS[i]}→${v}`).join(' ')}`)
+    .join(', ')
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v))
 
@@ -112,6 +122,9 @@ export function ResultPanel({ busy, onStatus, onDone, onLog, onDeskewing, ref }:
   const [viewPct, setViewPct] = useState<number | null>(null)
   const [hasSel, setHasSel] = useState(false)
   const [colorOpen, setColorOpen] = useState(false)
+  const [yellowCast, setYellowCast] = useState(false)
+  /** 새 결과가 나올 때마다 올려 색 보정 창을 처음 상태로 되돌린다 */
+  const [resultId, setResultId] = useState(0)
 
   const hasResultRef = useRef(false)
   const cropRef = useRef<CropRect | null>(null)
@@ -286,6 +299,9 @@ export function ResultPanel({ busy, onStatus, onDone, onLog, onDeskewing, ref }:
       .getContext('2d')!
       .putImageData(new ImageData(new Uint8ClampedArray(img.data.buffer as ArrayBuffer), img.width, img.height), 0, 0)
     clearHistory()
+    setYellowCast(false)
+    setColorOpen(false)
+    setResultId((v) => v + 1)
     dragRef.current = null
     cropRef.current = null
     hasResultRef.current = true
@@ -365,8 +381,15 @@ export function ResultPanel({ busy, onStatus, onDone, onLog, onDeskewing, ref }:
     onStatusRef.current(`${w} × ${h}px 로 크기를 바꿨습니다. ([원래대로]로 되돌릴 수 있습니다)`, 'ok')
   }
 
+  const logMatch = (name: string, { curves, aligned, score, before, after }: ColorMatch) =>
+    onLog(
+      aligned ? 'info' : 'warn',
+      `[색 보정] 기준 이미지 "${name}" ${aligned ? '위치 맞춤' : '같은 그림이 아니어서 색 분포만 맞춤'} (상관 ${score.toFixed(2)}), ` +
+        `평균 색 차이 ${before.toFixed(1)} → ${after.toFixed(1)}, ${curveText(curves)}`
+    )
+
   /** 색 보정 창의 [적용]: 미리보기와 같은 변환표로 실제 픽셀을 바꾼다 */
-  const applyColor = (luts: ColorLuts, { blue, soften }: ColorAmounts) => {
+  const applyColor = (luts: ColorLuts, curves: ColorCurves) => {
     const canvas = canvasRef.current!
     if (!hasResultRef.current || busyRef.current) return
     beginEdit('색 보정')
@@ -376,8 +399,22 @@ export function ResultPanel({ busy, onStatus, onDone, onLog, onDeskewing, ref }:
       ColorAdjust.applyLuts(piece.data, luts)
       ctx.putImageData(piece, 0, y)
     }
-    onLog('info', `[색 보정] 누런기 제거 ${blue}%, 대비 완화 ${soften}%`)
+    setYellowCast(false)
+    onLog('info', `[색 보정] ${curveText(curves)}`)
     onStatusRef.current('색을 보정했습니다. ([원래대로]로 되돌릴 수 있습니다)', 'ok')
+  }
+
+  const checkCast = () => {
+    const canvas = canvasRef.current!
+    if (!hasResultRef.current) return false
+    const cast = ColorAdjust.estimateCast(shrunkPixels(canvas, CAST_SAMPLE_DIM).data)
+    onLog(
+      cast.yellow ? 'warn' : 'info',
+      `[누런기] 회색 계열 ${(cast.share * 100).toFixed(1)}%, 파랑 치우침 ${cast.shift.toFixed(1)} → ` +
+        (cast.yellow ? '누런기 의심' : '뚜렷한 누런기 없음')
+    )
+    setYellowCast(cast.yellow)
+    return cast.yellow
   }
 
   const cancelDeskew = () => {
@@ -386,15 +423,17 @@ export function ResultPanel({ busy, onStatus, onDone, onLog, onDeskewing, ref }:
     deskewWorkerRef.current = null
   }
 
-  /** 결과 이미지의 글줄 기울기를 찾아 수평이 되도록 돌린다 (수평보정 버튼) */
-  const deskew = () => {
+  /** 결과 이미지의 글줄 기울기를 찾아 수평이 되도록 돌린다 (수평보정 버튼, 합친 후 자동 수평보정) */
+  const deskew = (onAutoFinish?: () => void) => {
     const canvas = canvasRef.current!
-    if (!hasResultRef.current || busyRef.current) return
+    // 자동 보정은 합치기가 막 끝나 busy 가 아직 화면에 반영되지 않은 시점에 불린다
+    if (!hasResultRef.current || (busyRef.current && !onAutoFinish)) return
     const finish = (text: string, kind?: StatusKind) => {
       cancelDeskew()
       onDeskewing(false)
       if (kind === 'ok') onDoneRef.current(text)
       else onStatusRef.current(text, kind)
+      onAutoFinish?.()
     }
     const fail = (message: string) => {
       onLog('error', `[수평 보정] 실패: ${message}`)
@@ -430,7 +469,7 @@ export function ResultPanel({ busy, onStatus, onDone, onLog, onDeskewing, ref }:
           )
           if (!image) {
             if (skew.found) finish('글자가 이미 수평이라 보정하지 않았습니다.', 'ok')
-            else finish('기울기를 판단할 만한 글자를 찾지 못해 보정하지 않았습니다.', 'error')
+            else finish('기울기를 판단할 만한 글자를 찾지 못해 보정하지 않았습니다.', onAutoFinish ? undefined : 'error')
             return
           }
           try {
@@ -511,6 +550,7 @@ export function ResultPanel({ busy, onStatus, onDone, onLog, onDeskewing, ref }:
     applyCrop,
     resetCrop,
     deskew,
+    checkCast,
     cancelDeskew,
     setCrop: (r) => updateCrop(r),
     getState: () => ({
@@ -693,7 +733,7 @@ export function ResultPanel({ busy, onStatus, onDone, onLog, onDeskewing, ref }:
         return
       }
       // 버튼·체크박스에 포커스가 있을 때의 Enter 는 그 컨트롤이 처리한다
-      if ((e.target as HTMLElement | null)?.closest?.('button, input, [role="checkbox"]')) return
+      if ((e.target as HTMLElement | null)?.closest?.('button, input, [role="checkbox"], [role="dialog"]')) return
       if (e.key === 'Escape') updateCrop(null)
       else if (e.key === 'Enter' && cropRef.current) applyCrop()
     }
@@ -753,11 +793,20 @@ export function ResultPanel({ busy, onStatus, onDone, onLog, onDeskewing, ref }:
           label="수평보정 (글자를 기준으로 기울기를 찾아 수평으로 맞춥니다)"
           variant="outline"
           disabled={busy || !hasResult}
-          onClick={deskew}
+          onClick={() => deskew()}
         >
           <Baseline />
         </IconButton>
-        <ColorButton disabled={busy || !hasResult} open={colorPreview} onOpenChange={setColorOpen} onApply={applyColor} />
+        <ColorButton
+          key={resultId}
+          highlight={yellowCast}
+          disabled={busy || !hasResult}
+          open={colorPreview}
+          onOpenChange={setColorOpen}
+          getPixels={(maxDim) => shrunkPixels(canvasRef.current!, maxDim)}
+          onMatched={logMatch}
+          onApply={applyColor}
+        />
         <IconButton
           id="btn-zoom"
           label={zoomLabel}

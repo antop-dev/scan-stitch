@@ -297,6 +297,28 @@ app.whenReady().then(async () => {
     await ev('document.getElementById("btn-color").click(); 0');
     await sleep(500);
     if (!(await filter()).includes('color-preview-filter')) throw new Error('색보정 미리보기가 걸리지 않습니다.');
+    const values = () => ev('document.getElementById("color-values").textContent');
+    if (!(await ev('document.getElementById("btn-color-apply").disabled')) || (await values()) !== '32→3280→80128→128176→176224→224') {
+      throw new Error('처음 곡선은 그대로여야 합니다: ' + (await values()));
+    }
+    // 파랑 채널의 가운데 점을 실제 마우스로 끌어 올린다
+    await ev('document.getElementById("color-channel-b").click(); 0');
+    await sleep(100);
+    const dot = await ev('(() => { const r = document.getElementById("curve-point-2").getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()');
+    const dotMouse = (type, dy) => win.webContents.sendInputEvent({ type, x: Math.round(dot.x), y: Math.round(dot.y + dy), button: 'left', clickCount: 1 });
+    dotMouse('mouseMove', 0);
+    dotMouse('mouseDown', 0);
+    for (let i = 1; i <= 5; i++) { dotMouse('mouseMove', -3 * i); await sleep(30); }
+    dotMouse('mouseUp', -15);
+    await sleep(300);
+    const dragged = Number(((await values()).match(/128→(\d+?)176→/) || [])[1]);
+    if (!(dragged > 138 && dragged < 160)) throw new Error('곡선의 점을 끌 수 없습니다: ' + (await values()));
+    win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Tab' });
+    await ev('document.getElementById("curve-point-2").focus(); 0');
+    win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Up' });
+    win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Up' });
+    await sleep(200);
+    if (!(await values()).includes(`128→${dragged + 1}`)) throw new Error('방향키로 곡선을 조절할 수 없습니다: ' + (await values()));
     await same(s0, '색보정 미리보기는 픽셀을 바꾸지 않음');
     const colorPreviewShot = await win.webContents.capturePage();
     fs.writeFileSync(path.join(outDir, 'color-preview.png'), colorPreviewShot.toPNG());
@@ -314,7 +336,31 @@ app.whenReady().then(async () => {
     if (await filter()) throw new Error('색보정을 적용한 뒤에도 미리보기 필터가 남아 있습니다.');
     const colorAppliedShot = await win.webContents.capturePage();
     fs.writeFileSync(path.join(outDir, 'color-applied.png'), colorAppliedShot.toPNG());
-    await key('Z'); await same(s0, '색보정 실행 취소');
+    // 적용한 이미지를 기준 이미지(SELFTEST_REFERENCE 환경 변수의 파일, 없으면 처음 이미지)에 맞춘다
+    const refPath = process.env.SELFTEST_REFERENCE || inputs[0];
+    ipcMain.handle('open-images', () => [{ name: '기준.png', data: new Uint8Array(fs.readFileSync(refPath)) }]);
+    if (process.env.SELFTEST_REFERENCE) await key('Z');
+    await ev('document.getElementById("btn-color").click(); 0');
+    await sleep(300);
+    if (!(await values()).startsWith('32→3280→80')) throw new Error('적용한 뒤 곡선이 초기화되지 않습니다: ' + (await values()));
+    await ev('document.getElementById("btn-color-match").click(); 0');
+    const note = () => ev('document.getElementById("color-note").textContent');
+    for (let i = 0; !/맞췄습니다|비슷해/.test(await note()); i++) {
+      if (i > 100) throw new Error('기준 이미지에 맞추지 못했습니다: ' + (await note()));
+      await sleep(100);
+    }
+    await sleep(500);
+    console.log('기준 이미지:', await note(), '|', await values());
+    const diff = (await note()).match(/차이 ([\d.]+) → ([\d.]+)/);
+    if (!diff || !(Number(diff[2]) < Number(diff[1]))) throw new Error('기준 이미지와 가까워지지 않습니다: ' + (await note()));
+    fs.writeFileSync(path.join(outDir, 'color-match.png'), (await win.webContents.capturePage()).toPNG());
+    await ev('document.getElementById("btn-color-apply").click(); 0');
+    await sleep(500);
+    fs.writeFileSync(path.join(outDir, 'color-matched.png'), (await win.webContents.capturePage()).toPNG());
+    ipcMain.removeHandler('open-images');
+    await key('Z');
+    if (!process.env.SELFTEST_REFERENCE) await key('Z');
+    await same(s0, '색보정 실행 취소');
 
     // ---- 저장(Ctrl+S): 저장 대화상자만 가짜로 바꿔 실제로 넘어온 파일 내용을 확인 ----
     const savePath = path.join(outDir, 'saved.png');
@@ -416,33 +462,71 @@ app.whenReady().then(async () => {
     await sleep(300);
     if (!saved || suggested !== '편집 원본_편집.png') throw new Error('불러온 이미지의 저장 이름이 다릅니다: ' + suggested);
 
-    // ---- 설정 창: 체크가 저장된다 ----
+    // ---- 설정 창: 체크가 저장되고, 자동 수평보정을 켜면 합친 뒤 이어서 보정한다 ----
     const saved2 = () => ev('localStorage.getItem("scan-stitch.settings")');
-    if ((await saved2()) !== '{"scanSound":true,"stitchSound":true,"removeBg":true}') throw new Error('설정 기본값이 다릅니다: ' + (await saved2()));
+    if ((await saved2()) !== '{"scanSound":true,"stitchSound":true,"autoDeskew":false,"removeBg":true}') throw new Error('설정 기본값이 다릅니다: ' + (await saved2()));
     await ev('document.getElementById("btn-settings").click(); 0');
     await sleep(300);
-    for (const id of ['set-scan-sound', 'set-stitch-sound']) {
+    for (const id of ['set-scan-sound', 'set-stitch-sound', 'set-auto-deskew']) {
       await ev(`document.getElementById("${id}").click(); 0`);
       await sleep(100);
     }
-    if ((await saved2()) !== '{"scanSound":false,"stitchSound":false,"removeBg":true}') throw new Error('설정이 저장되지 않습니다: ' + (await saved2()));
+    if ((await saved2()) !== '{"scanSound":false,"stitchSound":false,"autoDeskew":true,"removeBg":true}') throw new Error('설정이 저장되지 않습니다: ' + (await saved2()));
     await sleep(300);
     fs.writeFileSync(path.join(outDir, 'settings.png'), (await win.webContents.capturePage()).toPNG());
     await ev('document.getElementById("btn-settings-close").click(); 0');
     await sleep(300);
     if (await ev('!!document.getElementById("settings-dialog")')) throw new Error('설정 창이 닫히지 않습니다.');
-    // 결과가 이미 있는 상태에서 다시 합쳐도 완료를 알린다
-    await ev('window.scanApp.runStitch(); 0');
-    const tAgain = Date.now();
-    do {
+    // 화면에 그려지지 않을 만큼 짧게 끝날 수도 있으므로 작업 표시가 뜬 적이 있는지 관찰한다
+    await ev(`window.__overlaySeen = false;
+      new MutationObserver(() => { if (document.getElementById('busy-overlay')) window.__overlaySeen = true; })
+        .observe(document.body, { childList: true, subtree: true }); 0`);
+    const stitchAgain = async () => {
+      await ev('window.scanApp.runStitch(); 0');
+      const t = Date.now();
+      do {
+        await sleep(200);
+        st = await ev('window.scanApp.getState()');
+        if (Date.now() - t > 300000) throw new Error('자동 수평보정 시간 초과');
+      } while (st.busy);
+      await sleep(300);
+    };
+    await stitchAgain();
+    const autoLog = await statusText();
+    if (!st.hasResult || !(await ev('window.__overlaySeen')) || (await overlay()) !== 'false:false') throw new Error('자동 수평보정이 실행되지 않았습니다.');
+    if (!/합쳤습니다|처리를 완료/.test(await toasts()) && !/합치지 못했습니다/.test(autoLog)) throw new Error('자동 수평보정 뒤 완료 알림이 없습니다: ' + (await toasts()));
+    console.log('설정/자동 수평보정:', autoLog, '|', await toasts());
+
+    // ---- 누런기 알림: 회색이 누렇게 치우친 이미지는 합친 뒤 색보정을 권하고, 적용하면 강조가 사라진다 ----
+    const tinted = () => ev('document.getElementById("btn-color").getAttribute("aria-label").includes("누런기가 있는 것")');
+    const stitchGray = async (shift) => {
+      await ev('document.getElementById("btn-clear").click(); 0');
       await sleep(200);
-      st = await ev('window.scanApp.getState()');
-      if (Date.now() - tAgain > 300000) throw new Error('다시 합치기 시간 초과');
-    } while (st.busy);
+      await ev(`(async () => {
+        const c = document.createElement('canvas');
+        c.width = 600; c.height = 400;
+        const x = c.getContext('2d');
+        for (let i = 0; i < 12; i++) { const v = 40 + i * 13; x.fillStyle = 'rgb(' + [v, v, v + (${shift})] + ')'; x.fillRect(i * 50, 0, 50, 400); }
+        const blob = await new Promise((r) => c.toBlob(r, 'image/png'));
+        await window.scanApp.addFiles([new File([blob], 'gray.png', { type: 'image/png' })]);
+      })()`);
+      await stitchAgain();
+    };
+    await stitchGray(0);
+    if ((await tinted()) || /누런기/.test((await toasts()) + (await statusText()))) throw new Error('중립 회색인데 누런기 알림이 떴습니다.');
+    await stitchGray(-15);
+    if (!(await tinted()) || !/처리를 완료.*누런기/.test(await toasts()) || !/누런기/.test(await statusText())) {
+      throw new Error('누런기 알림이 없습니다: ' + (await toasts()) + ' | ' + (await statusText()));
+    }
+    fs.writeFileSync(path.join(outDir, 'yellow.png'), (await win.webContents.capturePage()).toPNG());
+    await ev('document.getElementById("btn-color").click(); 0');
     await sleep(300);
-    if (!st.hasResult || st.canReset) throw new Error('다시 합친 결과가 다릅니다: ' + JSON.stringify(st));
-    if (!/합쳤습니다|처리를 완료/.test(await toasts())) throw new Error('다시 합친 뒤 완료 알림이 없습니다: ' + (await toasts()));
-    console.log('설정/다시 합치기:', await toasts());
+    await ev('document.getElementById("btn-color-yellow").click(); 0');
+    await sleep(200);
+    await ev('document.getElementById("btn-color-apply").click(); 0');
+    await sleep(300);
+    if (await tinted()) throw new Error('색보정을 적용했는데 누런기 강조가 남아 있습니다.');
+    console.log('누런기 알림: 통과');
 
     // ---- 흰 여백 옵션과 설정은 앱을 다시 켜도(화면을 다시 불러와도) 유지된다 ----
     const openSettings = async () => {
@@ -460,7 +544,7 @@ app.whenReady().then(async () => {
     }
     await openSettings();
     const bgState = await ev('document.getElementById("set-remove-bg").dataset.state');
-    if (bgState !== 'unchecked' || !(await saved2()).includes('"stitchSound":false,"removeBg":false')) throw new Error('다시 불러온 뒤 설정이 유지되지 않습니다: ' + bgState + ' ' + (await saved2()));
+    if (bgState !== 'unchecked' || !(await saved2()).includes('"autoDeskew":true,"removeBg":false')) throw new Error('다시 불러온 뒤 설정이 유지되지 않습니다: ' + bgState + ' ' + (await saved2()));
     console.log('설정 유지: 통과');
 
     console.log('저장 위치:', outDir);

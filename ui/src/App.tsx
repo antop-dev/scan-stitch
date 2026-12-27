@@ -416,7 +416,17 @@ export default function App() {
     )
 
     finishRun()
+    // 자동 수평보정을 켰으면 보정까지 끝난 뒤에 완료를 알린다
+    const autoDeskew = appSettingsRef.current.autoDeskew
+    if (autoDeskew) resultRef.current?.deskew(() => announceDone(msg, snapshot, true))
+    else announceDone(msg, snapshot, false)
+  }
+
+  /** 합치기 완료를 소리, 토스트, 상태 표시줄로 알린다. 결과가 누렇게 보이면 색보정도 함께 권한다 */
+  function announceDone(msg: DoneMessage, snapshot: Item[], deskewed: boolean) {
     if (appSettingsRef.current.stitchSound) void playDone()
+    const yellow = resultRef.current?.checkCast() ?? false
+    const hint = yellow ? ' 누런기가 있는 것 같습니다. 색보정을 해 보세요.' : ''
     if (msg.unmatched.length) {
       const names = msg.unmatched.map((i) => `"${snapshot[i].name}"`).join(', ')
       setStatus(
@@ -424,11 +434,15 @@ export default function App() {
         'error'
       )
     } else if (snapshot.length === 1) {
-      setStatus('이미지가 1장뿐이라 합성 없이 그대로 표시했습니다.')
-      toast('이미지 처리를 완료했습니다.')
+      // 자동 수평보정을 했으면 상태 표시줄에는 보정 결과를 남겨 둔다
+      if (!deskewed) setStatus('이미지가 1장뿐이라 합성 없이 그대로 표시했습니다.')
+      toast('이미지 처리를 완료했습니다.' + hint)
     } else {
-      toast(`이미지 ${msg.placements.length}장을 합쳤습니다. (${msg.width} × ${msg.height}px)`)
+      const { width, height } = resultRef.current?.getState() ?? msg // 수평보정을 하면 크기가 달라진다
+      toast(`이미지 ${msg.placements.length}장을 합쳤습니다. (${width} × ${height}px)` + hint)
     }
+    // 합치지 못한 이미지가 있으면 그 안내를 남겨 둔다 (누런기는 색보정 아이콘 색과 로그로 알 수 있다)
+    if (yellow && !msg.unmatched.length) setStatus(hint.trim())
   }
 
   function cancelRun() {
