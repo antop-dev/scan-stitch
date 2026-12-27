@@ -28,11 +28,11 @@ function createWindow() {
   return win;
 }
 
-ipcMain.handle('open-images', async (event) => {
+ipcMain.handle('open-images', async (event, single) => {
   const win = BrowserWindow.fromWebContents(event.sender);
   const result = await dialog.showOpenDialog(win, {
-    title: '스캔한 이미지 선택',
-    properties: ['openFile', 'multiSelections'],
+    title: single ? '편집할 이미지 열기' : '스캔한 이미지 선택',
+    properties: single ? ['openFile'] : ['openFile', 'multiSelections'],
     filters: [
       { name: '이미지', extensions: IMAGE_EXTENSIONS },
       { name: '모든 파일', extensions: ['*'] },

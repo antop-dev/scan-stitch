@@ -1,7 +1,8 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('scanApi', {
-  openImages: () => ipcRenderer.invoke('open-images'),
+  /** single 이 true 면 한 장만 고를 수 있다 */
+  openImages: (single) => ipcRenderer.invoke('open-images', !!single),
   listScanners: () => ipcRenderer.invoke('list-scanners'),
   scanImage: (opts) => ipcRenderer.invoke('scan-image', opts),
   /** 스캔 진행률(0~100)을 받는다. 구독을 끝내는 함수를 돌려준다 */

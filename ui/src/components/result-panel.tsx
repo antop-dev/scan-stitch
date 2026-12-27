@@ -9,19 +9,21 @@ import {
   type Ref,
 } from 'react'
 import { Baseline, ClipboardCopy, Crop, Maximize2, Minimize2, Save, Undo2 } from 'lucide-react'
+import ColorAdjust, { type ColorAmounts, type ColorLuts } from '../../../src/color-adjust.js'
 import { Button } from '@/components/ui/button'
+import { COLOR_FILTER_ID, ColorButton } from '@/components/color-button'
 import { IconButton } from '@/components/icon-button'
 import { MAX_CANVAS_PIXELS, resampled } from '@/lib/images'
 import { cn } from '@/lib/utils'
 import type { CropRect, LogLevel, StatusKind } from '@/types'
 
 export interface ResultHandle {
-  show(img: { width: number; height: number; data: { buffer: ArrayBuffer } }, baseInfo: string): void
+  /** openedName 을 주면 합친 결과가 아니라 [열기]로 불러온 파일로 표시한다 */
+  show(img: { width: number; height: number; data: { buffer: ArrayBufferLike } }, baseInfo: string, openedName?: string): void
   clear(): void
   applyCrop(): void
   resetCrop(): void
-  /** onAutoFinish 를 주면 합치기에 이어지는 자동 보정: 끝나면(성공/실패/보정 불필요, 취소 제외) 불러 준다 */
-  deskew(onAutoFinish?: () => void): void
+  deskew(): void
   /** 진행 중인 수평 보정을 중단한다 (결과 이미지는 그대로) */
   cancelDeskew(): void
   setCrop(r: CropRect | null): void
@@ -81,6 +83,7 @@ interface Snapshot {
 
 /** 실행 취소/다시 실행용으로 보관하는 픽셀 수 한도 (약 512MB). 넘으면 오래된 것부터 버리되 최소 한 단계는 남긴다 */
 const MAX_HISTORY_PIXELS = MAX_CANVAS_PIXELS / 2
+const COLOR_ROWS = 512 // 색 보정을 한 번에 적용하는 행 수 (큰 이미지의 메모리 사용량 제한)
 const MIN_CROP = 1
 const HIT_PX = 9 // 화면 기준 모서리·변 판정 범위
 const CURSORS: Record<Mode, string> = {
@@ -100,11 +103,15 @@ export function ResultPanel({ busy, onStatus, onDone, onLog, onDeskewing, ref }:
   const [size, setSize] = useState({ w: 0, h: 0 })
   const [edited, setEdited] = useState(false)
   const [baseInfo, setBaseInfo] = useState('')
+  /** [열기]로 불러온 파일 이름. null 이면 합친 결과 */
+  const [openedName, setOpenedName] = useState<string | null>(null)
+  const openedNameRef = useRef<string | null>(null)
   /** null = 화면에 맞춤, 숫자 = 고정 배율 (1 = 원본 크기) */
   const [zoom, setZoom] = useState<number | null>(null)
   const anchorRef = useRef<{ ix: number; iy: number; mx: number; my: number } | null>(null)
   const [viewPct, setViewPct] = useState<number | null>(null)
   const [hasSel, setHasSel] = useState(false)
+  const [colorOpen, setColorOpen] = useState(false)
 
   const hasResultRef = useRef(false)
   const cropRef = useRef<CropRect | null>(null)
@@ -271,13 +278,13 @@ export function ResultPanel({ busy, onStatus, onDone, onLog, onDeskewing, ref }:
     onDoneRef.current(`${name}: ${target.action} (${width} × ${height}px)`)
   }
 
-  const show: ResultHandle['show'] = (img, info) => {
+  const show: ResultHandle['show'] = (img, info, opened) => {
     const canvas = canvasRef.current!
     canvas.width = img.width
     canvas.height = img.height
     canvas
       .getContext('2d')!
-      .putImageData(new ImageData(new Uint8ClampedArray(img.data.buffer), img.width, img.height), 0, 0)
+      .putImageData(new ImageData(new Uint8ClampedArray(img.data.buffer as ArrayBuffer), img.width, img.height), 0, 0)
     clearHistory()
     dragRef.current = null
     cropRef.current = null
@@ -286,6 +293,8 @@ export function ResultPanel({ busy, onStatus, onDone, onLog, onDeskewing, ref }:
     setHasSel(false)
     setZoom(null)
     setBaseInfo(info)
+    openedNameRef.current = opened ?? null
+    setOpenedName(openedNameRef.current)
     setSize({ w: img.width, h: img.height })
     setHasResult(true)
   }
@@ -330,7 +339,7 @@ export function ResultPanel({ busy, onStatus, onDone, onLog, onDeskewing, ref }:
     beginEdit('원래대로')
     drawImage(orig)
     markEdited(false)
-    onDoneRef.current('편집하기 전의 합친 이미지로 되돌렸습니다.')
+    onDoneRef.current(`편집하기 전의 ${openedNameRef.current === null ? '합친 ' : ''}이미지로 되돌렸습니다.`)
   }
 
   /** 실제 픽셀 크기를 바꾼다 (50% / 75% 버튼) */
@@ -356,23 +365,36 @@ export function ResultPanel({ busy, onStatus, onDone, onLog, onDeskewing, ref }:
     onStatusRef.current(`${w} × ${h}px 로 크기를 바꿨습니다. ([원래대로]로 되돌릴 수 있습니다)`, 'ok')
   }
 
+  /** 색 보정 창의 [적용]: 미리보기와 같은 변환표로 실제 픽셀을 바꾼다 */
+  const applyColor = (luts: ColorLuts, { blue, soften }: ColorAmounts) => {
+    const canvas = canvasRef.current!
+    if (!hasResultRef.current || busyRef.current) return
+    beginEdit('색 보정')
+    const ctx = canvas.getContext('2d')!
+    for (let y = 0; y < canvas.height; y += COLOR_ROWS) {
+      const piece = ctx.getImageData(0, y, canvas.width, Math.min(COLOR_ROWS, canvas.height - y))
+      ColorAdjust.applyLuts(piece.data, luts)
+      ctx.putImageData(piece, 0, y)
+    }
+    onLog('info', `[색 보정] 누런기 제거 ${blue}%, 대비 완화 ${soften}%`)
+    onStatusRef.current('색을 보정했습니다. ([원래대로]로 되돌릴 수 있습니다)', 'ok')
+  }
+
   const cancelDeskew = () => {
     clearTimeout(deskewTimerRef.current)
     deskewWorkerRef.current?.terminate()
     deskewWorkerRef.current = null
   }
 
-  /** 결과 이미지의 글줄 기울기를 찾아 수평이 되도록 돌린다 (수평보정 버튼, 합친 후 자동 수평보정) */
-  const deskew = (onAutoFinish?: () => void) => {
+  /** 결과 이미지의 글줄 기울기를 찾아 수평이 되도록 돌린다 (수평보정 버튼) */
+  const deskew = () => {
     const canvas = canvasRef.current!
-    // 자동 보정은 합치기가 막 끝나 busy 가 아직 화면에 반영되지 않은 시점에 불린다
-    if (!hasResultRef.current || (busyRef.current && !onAutoFinish)) return
+    if (!hasResultRef.current || busyRef.current) return
     const finish = (text: string, kind?: StatusKind) => {
       cancelDeskew()
       onDeskewing(false)
       if (kind === 'ok') onDoneRef.current(text)
       else onStatusRef.current(text, kind)
-      onAutoFinish?.()
     }
     const fail = (message: string) => {
       onLog('error', `[수평 보정] 실패: ${message}`)
@@ -408,7 +430,7 @@ export function ResultPanel({ busy, onStatus, onDone, onLog, onDeskewing, ref }:
           )
           if (!image) {
             if (skew.found) finish('글자가 이미 수평이라 보정하지 않았습니다.', 'ok')
-            else finish('기울기를 판단할 만한 글자를 찾지 못해 보정하지 않았습니다.', onAutoFinish ? undefined : 'error')
+            else finish('기울기를 판단할 만한 글자를 찾지 못해 보정하지 않았습니다.', 'error')
             return
           }
           try {
@@ -450,7 +472,10 @@ export function ResultPanel({ busy, onStatus, onDone, onLog, onDeskewing, ref }:
   }
 
   const saveToFile = async () => {
-    const filePath = await window.scanApi.chooseSavePath('합친이미지.png')
+    const filePath = await window.scanApi.chooseSavePath(
+      // 원본 파일을 실수로 덮어쓰지 않게 다른 이름을 제안한다
+      openedNameRef.current === null ? '합친이미지.png' : `${openedNameRef.current.replace(/\.[^.]+$/, '')}_편집.png`
+    )
     if (!filePath) return
     const isJpeg = /\.jpe?g$/i.test(filePath)
     onStatusRef.current('저장하는 중…')
@@ -708,6 +733,7 @@ export function ResultPanel({ busy, onStatus, onDone, onLog, onDeskewing, ref }:
     }
   }, [layoutCrop, updateCrop])
 
+  const colorPreview = colorOpen && hasResult && !busy
   const zoomLabel = zoom === null ? '원본 크기로 보기' : '화면에 맞춰 보기'
 
   return (
@@ -715,24 +741,23 @@ export function ResultPanel({ busy, onStatus, onDone, onLog, onDeskewing, ref }:
       <div className="mb-2.5 flex items-center gap-2">
         <span id="result-info" className="min-w-0 truncate text-muted-foreground">
           {hasResult
-            ? `${edited ? '편집한' : '합친'} 이미지: ${size.w} × ${size.h}px · ${baseInfo}`
+            ? `${edited ? '편집한' : openedName === null ? '합친' : '불러온'} 이미지: ${size.w} × ${size.h}px · ${baseInfo}`
             : '결과가 여기에 표시됩니다.'}
         </span>
         <span id="view-info" className="ml-1 font-semibold whitespace-nowrap">
           {hasResult && viewPct !== null ? `보기 배율: ${viewPct}%` : ''}
         </span>
         <span className="flex-1" />
-        <Button
+        <IconButton
           id="btn-deskew"
+          label="수평보정 (글자를 기준으로 기울기를 찾아 수평으로 맞춥니다)"
           variant="outline"
-          size="sm"
-          title="결과 이미지의 글자를 기준으로 기울기를 찾아 수평으로 맞춥니다"
           disabled={busy || !hasResult}
-          onClick={() => deskew()}
+          onClick={deskew}
         >
           <Baseline />
-          수평보정
-        </Button>
+        </IconButton>
+        <ColorButton disabled={busy || !hasResult} open={colorPreview} onOpenChange={setColorOpen} onApply={applyColor} />
         <IconButton
           id="btn-zoom"
           label={zoomLabel}
@@ -809,7 +834,10 @@ export function ResultPanel({ busy, onStatus, onDone, onLog, onDeskewing, ref }:
           id="result-canvas"
           ref={canvasRef}
           className={zoom === null ? 'fit' : ''}
-          style={zoom !== null ? { width: size.w * zoom, height: size.h * zoom } : undefined}
+          style={{
+            ...(zoom !== null && { width: size.w * zoom, height: size.h * zoom }),
+            ...(colorPreview && { filter: `url(#${COLOR_FILTER_ID})` }),
+          }}
           hidden={!hasResult}
         />
         <div id="crop-layer" ref={layerRef} className="crop-layer" hidden>
@@ -820,7 +848,7 @@ export function ResultPanel({ busy, onStatus, onDone, onLog, onDeskewing, ref }:
           className="absolute inset-0 flex items-center justify-center text-muted-foreground"
           hidden={hasResult}
         >
-          아직 합친 이미지가 없습니다
+          이미지를 합치거나 오른쪽 위 [열기]로 편집할 파일을 불러오세요
         </div>
       </div>
     </section>

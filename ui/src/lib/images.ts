@@ -18,7 +18,7 @@ export function guessMime(name: string) {
 }
 
 /** 이미지를 item.rotation 만큼 돌린 상태로 캔버스에 그린다 */
-async function rotatedCanvas(item: Item) {
+async function rotatedCanvas(item: Pick<Item, 'blob' | 'rotation'>) {
   const bmp = await createImageBitmap(item.blob)
   const turn = ((item.rotation % 360) + 360) % 360
   const swap = turn === 90 || turn === 270
@@ -38,7 +38,7 @@ async function rotatedCanvas(item: Item) {
 }
 
 /** RGBA 픽셀을 읽는다 (item.rotation 이 있으면 돌린 상태로) */
-export async function loadImageData(item: Item) {
+export async function loadImageData(item: Pick<Item, 'blob' | 'rotation'>) {
   const { canvas, ctx } = await rotatedCanvas(item)
   const { width, height, data } = ctx.getImageData(0, 0, canvas.width, canvas.height)
   canvas.width = canvas.height = 0

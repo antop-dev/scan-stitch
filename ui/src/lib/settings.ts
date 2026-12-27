@@ -4,14 +4,12 @@ export interface AppSettings {
   scanSound: boolean
   /** 이미지 합치기가 끝나면 효과음 재생 */
   stitchSound: boolean
-  /** 합친 뒤 자동으로 수평보정 */
-  autoDeskew: boolean
   /** 스캐너의 흰 여백 제외하고 합성 */
   removeBg: boolean
 }
 
 const KEY = 'scan-stitch.settings'
-const DEFAULTS: AppSettings = { scanSound: true, stitchSound: true, autoDeskew: false, removeBg: true }
+const DEFAULTS: AppSettings = { scanSound: true, stitchSound: true, removeBg: true }
 
 export function saveSettings(s: AppSettings) {
   try {
@@ -36,7 +34,6 @@ export function loadSettings(): AppSettings {
     return {
       scanSound: pick('scanSound'),
       stitchSound: pick('stitchSound'),
-      autoDeskew: pick('autoDeskew'),
       removeBg: pick('removeBg'),
     }
   } catch {

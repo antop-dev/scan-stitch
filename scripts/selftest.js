@@ -174,18 +174,18 @@ app.whenReady().then(async () => {
     }
     if (!sizeText.includes(`${st.width} × ${st.height}`)) throw new Error('상단 정보의 크기가 다릅니다: ' + sizeText);
     if (!/^보기 배율: \d+%$/.test(viewText)) throw new Error('상단 보기 배율 표시가 다릅니다: ' + viewText);
-    const labels = await ev(`['btn-zoom','btn-crop','btn-copy'].map((id) => {
+    const labels = await ev(`['btn-deskew','btn-color','btn-zoom','btn-crop','btn-copy'].map((id) => {
       const b = document.getElementById(id);
       return id + ':' + b.textContent.trim().length + ':' + !!b.querySelector('svg') + ':' + !!b.getAttribute('aria-label');
     })`);
     console.log('아이콘 버튼:', labels.join(' '));
     if (labels.some((l) => !/:0:true:true$/.test(l))) throw new Error('아이콘 전용 버튼이 아닙니다: ' + labels.join(' '));
-    // 수평보정(툴바 첫 버튼)과 저장은 아이콘과 글자를 함께 보여준다
-    const textButtons = await ev(`['btn-deskew','btn-save'].map((id) => {
+    // 저장은 아이콘과 글자를 함께 보여준다
+    const textButtons = await ev(`['btn-save'].map((id) => {
       const b = document.getElementById(id);
       return b.textContent.trim() + ':' + !!b.querySelector('svg') + ':' + b.disabled;
     }).join(' ')`);
-    if (textButtons !== '수평보정:true:false 저장:true:false') throw new Error('수평보정/저장 버튼이 다릅니다: ' + textButtons);
+    if (textButtons !== '저장:true:false') throw new Error('저장 버튼이 다릅니다: ' + textButtons);
     const firstBtn = await ev('document.getElementById("btn-save").parentElement.querySelector("button").id');
     if (firstBtn !== 'btn-deskew') throw new Error('툴바의 첫 버튼이 수평보정이 아닙니다: ' + firstBtn);
     const doneMsg = await ev('document.getElementById("status").textContent');
@@ -284,11 +284,44 @@ app.whenReady().then(async () => {
     await key('Z'); await same(s0, '실행 취소 5');
     console.log('실행 취소/다시 실행: 통과');
 
+    // ---- 색보정: 창을 열면 미리보기 필터만 걸리고, 적용하면 미리보기와 같은 변환으로 픽셀이 바뀐다 ----
+    const filter = () => ev('document.getElementById("result-canvas").style.filter');
+    const mean = () => ev(`(() => {
+      const c = document.getElementById('result-canvas');
+      const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+      const s = [0, 0, 0];
+      for (let i = 0; i < d.length; i += 4) for (let k = 0; k < 3; k++) s[k] += d[i + k];
+      return s.map((v) => v / (d.length / 4));
+    })()`);
+    const m0 = await mean();
+    await ev('document.getElementById("btn-color").click(); 0');
+    await sleep(500);
+    if (!(await filter()).includes('color-preview-filter')) throw new Error('색보정 미리보기가 걸리지 않습니다.');
+    await same(s0, '색보정 미리보기는 픽셀을 바꾸지 않음');
+    const colorPreviewShot = await win.webContents.capturePage();
+    fs.writeFileSync(path.join(outDir, 'color-preview.png'), colorPreviewShot.toPNG());
+    await ev('document.getElementById("btn-color-cancel").click(); 0');
+    await sleep(300);
+    if (await filter()) throw new Error('색보정을 취소했는데 미리보기가 남아 있습니다.');
+    await same(s0, '색보정 취소');
+    await ev('document.getElementById("btn-color").click(); 0');
+    await sleep(300);
+    await ev('document.getElementById("btn-color-apply").click(); 0');
+    await sleep(500);
+    const m1 = await mean();
+    console.log('색보정 평균 RGB:', m0.map((v) => v.toFixed(1)).join(','), '->', m1.map((v) => v.toFixed(1)).join(','));
+    if (m1[0] !== m0[0] || m1[1] !== m0[1] || !(m1[2] > m0[2])) throw new Error('색보정 결과가 다릅니다.');
+    if (await filter()) throw new Error('색보정을 적용한 뒤에도 미리보기 필터가 남아 있습니다.');
+    const colorAppliedShot = await win.webContents.capturePage();
+    fs.writeFileSync(path.join(outDir, 'color-applied.png'), colorAppliedShot.toPNG());
+    await key('Z'); await same(s0, '색보정 실행 취소');
+
     // ---- 저장(Ctrl+S): 저장 대화상자만 가짜로 바꿔 실제로 넘어온 파일 내용을 확인 ----
     const savePath = path.join(outDir, 'saved.png');
     let asked = 0;
     let saved = null;
-    ipcMain.handle('choose-save-path', async () => { asked++; await sleep(600); return savePath; });
+    let suggested = '';
+    ipcMain.handle('choose-save-path', async (e, name) => { asked++; suggested = name; await sleep(600); return savePath; });
     ipcMain.handle('write-file', (e, filePath, bytes) => { saved = { filePath, bytes: Buffer.from(bytes) }; return true; });
     await key('S');
     await key('S'); // 대화상자가 떠 있는 동안 또 눌러도 한 번만 저장한다
@@ -342,37 +375,74 @@ app.whenReady().then(async () => {
     if ((await ev('window.scanApp.getState()')).items !== itemsBefore + 1) throw new Error('스캔한 이미지가 추가되지 않았습니다.');
     console.log('스캔 진행률: 통과');
 
-    // ---- 설정 창: 체크가 저장되고, 자동 수평보정을 켜면 합친 뒤 이어서 보정한다 ----
+    // ---- 열기: 파일 하나를 합치지 않고 바로 편집한다. 취소하거나 읽을 수 없는 파일이면 화면이 그대로다 ----
+    let openReply = [];
+    let openSingle = null;
+    ipcMain.handle('open-images', (e, single) => { openSingle = single; return openReply; });
+    const openFile = async (reply) => {
+      openReply = reply;
+      await ev('document.getElementById("btn-open").click(); 0');
+      await sleep(200);
+      for (let i = 0; (await ev('window.scanApp.getState()')).busy; i++) {
+        if (i > 100) throw new Error('열기 시간 초과');
+        await sleep(100);
+      }
+      await sleep(200);
+    };
+    const statusText = () => ev('document.getElementById("status").textContent');
+    if ((await ev('document.getElementById("btn-settings").previousElementSibling.id')) !== 'btn-open') throw new Error('열기 버튼이 설정 왼쪽에 없습니다.');
+    const beforeOpen = await snap();
+    await openFile([]);
+    await same(beforeOpen, '열기 취소');
+    await openFile([{ name: '깨진파일.png', data: new Uint8Array([1, 2, 3]) }]);
+    await same(beforeOpen, '읽을 수 없는 파일 열기');
+    if (!(await statusText()).includes('열지 못했습니다')) throw new Error('열기 실패 안내가 없습니다: ' + (await statusText()));
+    await openFile([{ name: '편집 원본.png', data: new Uint8Array(fs.readFileSync(path.join(outDir, 'cropped.png'))) }]);
+    st = await ev('window.scanApp.getState()');
+    const openInfo = await ev('document.getElementById("result-info").textContent');
+    console.log('열기:', openInfo, '|', await statusText());
+    if (openSingle !== true || st.width !== want.w || st.height !== want.h || st.canUndo || st.canReset || !openInfo.includes('불러온') || st.items !== itemsBefore + 1) {
+      throw new Error('열기 결과가 다릅니다: ' + JSON.stringify(st));
+    }
+    fs.writeFileSync(path.join(outDir, 'opened.png'), (await win.webContents.capturePage()).toPNG());
+    const o0 = await snap();
+    await ev('document.getElementById("btn-half").click(); 0');
+    await sleep(400);
+    if ((await snap()) === o0) throw new Error('불러온 이미지를 편집할 수 없습니다.');
+    await key('Z'); await same(o0, '불러온 이미지 실행 취소');
+    saved = null;
+    await key('S');
+    for (let i = 0; !saved && i < 100; i++) await sleep(100);
+    await sleep(300);
+    if (!saved || suggested !== '편집 원본_편집.png') throw new Error('불러온 이미지의 저장 이름이 다릅니다: ' + suggested);
+
+    // ---- 설정 창: 체크가 저장된다 ----
     const saved2 = () => ev('localStorage.getItem("scan-stitch.settings")');
-    if ((await saved2()) !== '{"scanSound":true,"stitchSound":true,"autoDeskew":false,"removeBg":true}') throw new Error('설정 기본값이 다릅니다: ' + (await saved2()));
+    if ((await saved2()) !== '{"scanSound":true,"stitchSound":true,"removeBg":true}') throw new Error('설정 기본값이 다릅니다: ' + (await saved2()));
     await ev('document.getElementById("btn-settings").click(); 0');
     await sleep(300);
-    for (const id of ['set-scan-sound', 'set-stitch-sound', 'set-auto-deskew']) {
+    for (const id of ['set-scan-sound', 'set-stitch-sound']) {
       await ev(`document.getElementById("${id}").click(); 0`);
       await sleep(100);
     }
-    if ((await saved2()) !== '{"scanSound":false,"stitchSound":false,"autoDeskew":true,"removeBg":true}') throw new Error('설정이 저장되지 않습니다: ' + (await saved2()));
+    if ((await saved2()) !== '{"scanSound":false,"stitchSound":false,"removeBg":true}') throw new Error('설정이 저장되지 않습니다: ' + (await saved2()));
     await sleep(300);
     fs.writeFileSync(path.join(outDir, 'settings.png'), (await win.webContents.capturePage()).toPNG());
     await ev('document.getElementById("btn-settings-close").click(); 0');
     await sleep(300);
     if (await ev('!!document.getElementById("settings-dialog")')) throw new Error('설정 창이 닫히지 않습니다.');
-    // 화면에 그려지지 않을 만큼 짧게 끝날 수도 있으므로 작업 표시가 뜬 적이 있는지 관찰한다
-    await ev(`window.__overlaySeen = false;
-      new MutationObserver(() => { if (document.getElementById('busy-overlay')) window.__overlaySeen = true; })
-        .observe(document.body, { childList: true, subtree: true });
-      window.scanApp.runStitch(); 0`);
-    const tAuto = Date.now();
+    // 결과가 이미 있는 상태에서 다시 합쳐도 완료를 알린다
+    await ev('window.scanApp.runStitch(); 0');
+    const tAgain = Date.now();
     do {
       await sleep(200);
       st = await ev('window.scanApp.getState()');
-      if (Date.now() - tAuto > 300000) throw new Error('자동 수평보정 시간 초과');
+      if (Date.now() - tAgain > 300000) throw new Error('다시 합치기 시간 초과');
     } while (st.busy);
     await sleep(300);
-    const autoLog = await ev('document.getElementById("status").textContent');
-    if (!st.hasResult || !(await ev('window.__overlaySeen')) || (await overlay()) !== 'false:false') throw new Error('자동 수평보정이 실행되지 않았습니다.');
-    if (!/합쳤습니다|처리를 완료/.test(await toasts()) && !/합치지 못했습니다/.test(autoLog)) throw new Error('자동 수평보정 뒤 완료 알림이 없습니다: ' + (await toasts()));
-    console.log('설정/자동 수평보정:', autoLog, '|', await toasts());
+    if (!st.hasResult || st.canReset) throw new Error('다시 합친 결과가 다릅니다: ' + JSON.stringify(st));
+    if (!/합쳤습니다|처리를 완료/.test(await toasts())) throw new Error('다시 합친 뒤 완료 알림이 없습니다: ' + (await toasts()));
+    console.log('설정/다시 합치기:', await toasts());
 
     // ---- 흰 여백 옵션과 설정은 앱을 다시 켜도(화면을 다시 불러와도) 유지된다 ----
     const openSettings = async () => {
@@ -390,7 +460,7 @@ app.whenReady().then(async () => {
     }
     await openSettings();
     const bgState = await ev('document.getElementById("set-remove-bg").dataset.state');
-    if (bgState !== 'unchecked' || !(await saved2()).includes('"autoDeskew":true,"removeBg":false')) throw new Error('다시 불러온 뒤 설정이 유지되지 않습니다: ' + bgState + ' ' + (await saved2()));
+    if (bgState !== 'unchecked' || !(await saved2()).includes('"stitchSound":false,"removeBg":false')) throw new Error('다시 불러온 뒤 설정이 유지되지 않습니다: ' + bgState + ' ' + (await saved2()));
     console.log('설정 유지: 통과');
 
     console.log('저장 위치:', outDir);

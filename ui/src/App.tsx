@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Layers, RotateCcw, Trash2, Upload } from 'lucide-react'
+import { FolderOpen, Layers, RotateCcw, Trash2, Upload } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
 import { Progress } from '@/components/ui/progress'
@@ -91,6 +91,8 @@ export default function App() {
     saveSettings(s)
   }
   const nextId = useRef(1)
+  /** [열기] 실행 번호. 취소하면 올려서 늦게 끝난 불러오기를 버린다 */
+  const openRun = useRef(0)
   const workerRef = useRef<Worker | null>(null)
   const resultRef = useRef<ResultHandle>(null)
 
@@ -275,6 +277,34 @@ export default function App() {
     }
   }
 
+  /** 상단 [열기]: 이미지 파일 하나를 합치지 않고 결과 영역에 바로 띄워 편집한다 (왼쪽 목록은 그대로) */
+  async function openForEdit() {
+    if (busyRef.current) return
+    let run = 0
+    try {
+      const [file] = await window.scanApi.openImages(true)
+      if (!file || busyRef.current) return
+      run = ++openRun.current
+      setBusy(true)
+      setStatus(`"${file.name}" 파일을 여는 중…`)
+      const blob = new Blob([file.data as BlobPart], { type: guessMime(file.name) })
+      const bmp = await createImageBitmap(blob).catch(() => {
+        throw new Error('이미지로 읽을 수 없는 파일입니다.')
+      })
+      const { width, height } = bmp
+      bmp.close()
+      if (width * height > MAX_CANVAS_PIXELS) throw new Error(`이미지(${width} × ${height}px)가 너무 큽니다.`)
+      const img = await loadImageData({ blob, rotation: 0 })
+      if (run !== openRun.current) return // 여는 도중 취소함
+      resultRef.current?.show(img, file.name, file.name)
+      setStatus(`"${file.name}" 파일을 열었습니다. (${width} × ${height}px)`, 'ok')
+    } catch (e) {
+      if (run === openRun.current || !run) setStatus('파일을 열지 못했습니다: ' + (e as Error).message, 'error')
+    } finally {
+      if (run && run === openRun.current) setBusy(false)
+    }
+  }
+
   /** 완전 초기화: 이미지 목록, 합쳐진 이미지, 진행/로그/상태를 모두 비운다 (스캐너 설정은 유지) */
   function resetAll() {
     if (busyRef.current || scanning) return
@@ -386,14 +416,6 @@ export default function App() {
     )
 
     finishRun()
-    // 자동 수평보정을 켰으면 보정까지 끝난 뒤에 완료를 알린다
-    const autoDeskew = appSettingsRef.current.autoDeskew
-    if (autoDeskew) resultRef.current?.deskew(() => announceDone(msg, snapshot, true))
-    else announceDone(msg, snapshot, false)
-  }
-
-  /** 합치기 완료를 소리, 토스트, 상태 표시줄로 알린다 */
-  function announceDone(msg: DoneMessage, snapshot: Item[], deskewed: boolean) {
     if (appSettingsRef.current.stitchSound) void playDone()
     if (msg.unmatched.length) {
       const names = msg.unmatched.map((i) => `"${snapshot[i].name}"`).join(', ')
@@ -402,17 +424,16 @@ export default function App() {
         'error'
       )
     } else if (snapshot.length === 1) {
-      // 자동 수평보정을 했으면 상태 표시줄에는 보정 결과를 남겨 둔다
-      if (!deskewed) setStatus('이미지가 1장뿐이라 합성 없이 그대로 표시했습니다.')
+      setStatus('이미지가 1장뿐이라 합성 없이 그대로 표시했습니다.')
       toast('이미지 처리를 완료했습니다.')
     } else {
-      const { width, height } = resultRef.current?.getState() ?? msg // 수평보정을 하면 크기가 달라진다
-      toast(`이미지 ${msg.placements.length}장을 합쳤습니다. (${width} × ${height}px)`)
+      toast(`이미지 ${msg.placements.length}장을 합쳤습니다. (${msg.width} × ${msg.height}px)`)
     }
   }
 
   function cancelRun() {
     if (!busyRef.current) return
+    openRun.current++
     resultRef.current?.cancelDeskew()
     finishRun()
     appendLog('warn', '[취소] 사용자가 작업을 취소했습니다')
@@ -491,6 +512,18 @@ export default function App() {
               구역을 나눠 여러 번 스캔(또는 파일 추가)한 뒤 [이미지 합치기]를 누르면 겹치는 부분을 찾아 하나로 합쳐 줍니다.
             </p>
           </div>
+          <Button
+            id="btn-open"
+            variant="outline"
+            size="sm"
+            className="-mr-2"
+            title="이미지 파일 하나를 불러와 바로 편집합니다"
+            disabled={busy}
+            onClick={openForEdit}
+          >
+            <FolderOpen />
+            열기
+          </Button>
           <SettingsButton settings={appSettings} onChange={setAppSettings} />
         </header>
 
